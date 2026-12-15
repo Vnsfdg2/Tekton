@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/nanxing-core",
-    "crates/nanxing-app",
+    "crates/tekton-core",
+    "crates/tekton-app",
 ]
 
 [workspace.package]
-version = "0.9.2"
+version = "1.1.7"
 edition = "2021"
-authors = ["Nanxing Studio Team"]
+authors = ["Tekton Team"]
 license = "MIT"
 
 [workspace.dependencies]
@@ -22,6 +22,11 @@ jagua-rs = { version = "2.0.0", features = ["spp", "bpp"] }
 sparrow = { git = "https://github.com/JeroenGar/sparrow", rev = "6186a79ecc33ba74a4b559b74eb68910c830e073" }
 rand = "0.10"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.dev.package.jagua-rs]
 opt-level = 3

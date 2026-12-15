@@ -1,0 +1,17 @@
+[package]
+name = "tekton-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "Tekton"
+path = "src/main.rs"
+
+[dependencies]
+tekton-core = { path = "../tekton-core" }
+eframe.workspace = true
+egui.workspace = true
+egui_table.workspace = true
+rfd.workspace = true
+anyhow.workspace = true

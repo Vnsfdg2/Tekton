@@ -1,0 +1,16 @@
+[package]
+name = "tekton-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Tekton CNC engine: STEP B-Rep, SCX, DXF, Nesting 2D, Biesse CIX, stickers & reports"
+
+[dependencies]
+anyhow.workspace = true
+csv.workspace = true
+jagua-rs.workspace = true
+sparrow.workspace = true
+rand.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
