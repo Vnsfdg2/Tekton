@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.1.7"
+version = "1.1.8"
 edition = "2021"
 authors = ["Tekton Team"]
 license = "MIT"
@@ -22,6 +22,7 @@ jagua-rs = { version = "2.0.0", features = ["spp", "bpp"] }
 sparrow = { git = "https://github.com/JeroenGar/sparrow", rev = "6186a79ecc33ba74a4b559b74eb68910c830e073" }
 rand = "0.10"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+ab_glyph = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

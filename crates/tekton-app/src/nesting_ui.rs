@@ -259,6 +259,8 @@ pub struct NestingUiState {
     pub renaming_stock_id: Option<u64>,
     pub rename_stock_buf: String,
     pub stock_search_query: String,
+    /// Oddzielny filtr wyszukiwania w lewym panelu Nestingu (nie filtruje trybu Wiertarki SCX).
+    pub search_query: String,
 
     pub active_sheet_idx: usize,
     pub show_unplaced_tab: bool,
@@ -375,6 +377,7 @@ impl Default for NestingUiState {
             renaming_stock_id: None,
             rename_stock_buf: String::new(),
             stock_search_query: String::new(),
+            search_query: String::new(),
             active_sheet_idx: 0,
             show_unplaced_tab: false,
             selected_part_id: None,
@@ -1176,7 +1179,7 @@ impl NestingUiState {
         let mut out: Vec<NestInputPart> = Vec::new();
 
         for (idx, loaded) in step_panels.iter().enumerate() {
-            if loaded.manual_skip {
+            if loaded.nest_skip {
                 continue;
             }
             let ov = self.step_overrides.get(&loaded.file_stem);
@@ -1935,13 +1938,13 @@ impl NestingUiState {
             return status_msg;
         }
 
-        let active_step_cnt = step_panels.iter().filter(|p| !p.manual_skip).count();
+        let active_step_cnt = step_panels.iter().filter(|p| !p.nest_skip).count();
         let active_dxf_cnt = self.dxf_entries.iter().filter(|d| d.enabled).count();
         let total_positions = active_step_cnt + active_dxf_cnt;
 
         let total_pcs: usize = step_panels
             .iter()
-            .filter(|p| !p.manual_skip)
+            .filter(|p| !p.nest_skip)
             .map(|p| {
                 self.step_overrides
                     .get(&p.file_stem)
@@ -1958,7 +1961,7 @@ impl NestingUiState {
 
         let raw_area_m2: f64 = (step_panels
             .iter()
-            .filter(|p| !p.manual_skip)
+            .filter(|p| !p.nest_skip)
             .map(|p| {
                 let q = self
                     .step_overrides
@@ -2870,7 +2873,7 @@ impl NestingUiState {
                 continue;
             }
             let pid = STEP_PART_ID_BASE + idx as u64;
-            let enabled = !loaded.manual_skip;
+            let enabled = !loaded.nest_skip;
             let ov = self.step_overrides.get(&loaded.file_stem);
             let qty = ov.map(|o| o.quantity).unwrap_or(1);
             let mir = ov.and_then(|o| o.mirror_override);
@@ -3016,11 +3019,11 @@ impl NestingUiState {
                         "Użyj + STEP / + DXF powyżej",
                         "lub upuść pliki .STEP / .DXF tutaj",
                     );
-                    return None::<(String, usize, usize, f64, usize, bool)>;
+                    return None::<(String, usize, usize, f64, usize, bool, f32)>;
                 }
 
                 let clip_top = ui.clip_rect().top();
-                let mut sticky_info: Option<(String, usize, usize, f64, usize, bool)> = None;
+                let mut sticky_info: Option<(String, usize, usize, f64, usize, bool, f32)> = None;
 
                 for (grp_key, _grp_thk, grp_indices) in &group_order {
                     let has_header = !grp_key.is_empty();
@@ -3068,7 +3071,7 @@ impl NestingUiState {
 
                             if item.is_step {
                                 let loaded = &mut step_panels[item.idx];
-                                let enabled = !loaded.manual_skip;
+                                let enabled = !loaded.nest_skip;
                                 let ov = self
                                     .step_overrides
                                     .entry(loaded.file_stem.clone())
@@ -3174,7 +3177,7 @@ impl NestingUiState {
                                         }
                                         pending_select_part = Some(part_id);
                                     } else {
-                                        loaded.manual_skip = !loaded.manual_skip;
+                                        loaded.nest_skip = !loaded.nest_skip;
                                         pending_select_part = Some(part_id);
                                     }
                                 }
@@ -3261,10 +3264,16 @@ impl NestingUiState {
                     }
 
                     let body_end_y = ui.cursor().min.y;
-                    if has_header && !collapsed && hdr_top < clip_top && body_end_y > clip_top + 26.0
-                    {
-                        sticky_info =
-                            Some((grp_key.clone(), grp_cnt, grp_pcs, grp_area, grp_on, collapsed));
+                    if has_header && !collapsed && hdr_top < clip_top && body_end_y > clip_top {
+                        sticky_info = Some((
+                            grp_key.clone(),
+                            grp_cnt,
+                            grp_pcs,
+                            grp_area,
+                            grp_on,
+                            collapsed,
+                            body_end_y,
+                        ));
                     }
                     let _ = body_start_y;
                 }
@@ -3272,14 +3281,17 @@ impl NestingUiState {
                 sticky_info
             });
 
-        // Przyklejony nagłówek aktywnej grupy (sticky header na wierzchu ScrollArea)
-        if let Some((sk, scnt, spcs, sarea, son, scoll)) = scroll_out.inner {
+        // Przyklejony nagłówek aktywnej grupy (sticky header na wierzchu ScrollArea, przycięty do inner_rect)
+        if let Some((sk, scnt, spcs, sarea, son, scoll, body_end_y)) = scroll_out.inner {
+            let top_y = (body_end_y - 26.0).min(scroll_out.inner_rect.top());
             let sr = Rect::from_min_size(
-                scroll_out.inner_rect.left_top(),
+                Pos2::new(scroll_out.inner_rect.left(), top_y),
                 Vec2::new(scroll_out.inner_rect.width(), 26.0),
             );
+            let mut sticky_ui = ui.new_child(egui::UiBuilder::new().max_rect(scroll_out.inner_rect));
+            sticky_ui.set_clip_rect(scroll_out.inner_rect);
             let (clicked_hdr, clicked_eye) = paint_sticky_group_header(
-                ui,
+                &mut sticky_ui,
                 sr,
                 &sk,
                 scnt,
@@ -3311,7 +3323,7 @@ impl NestingUiState {
                 if it.group_key == gk {
                     if it.is_step {
                         if let Some(sp) = step_panels.get_mut(it.idx) {
-                            sp.manual_skip = !target_en;
+                            sp.nest_skip = !target_en;
                         }
                     } else if let Some(de) = self.dxf_entries.get_mut(it.idx) {
                         de.enabled = target_en;
@@ -3612,7 +3624,7 @@ impl NestingUiState {
                     let matches = if use_sel {
                         self.selected_part_ids.contains(&pid)
                     } else {
-                        !sp.manual_skip
+                        !sp.nest_skip
                     };
                     if matches {
                         let ov = self.step_overrides.entry(sp.file_stem.clone()).or_default();
@@ -3704,7 +3716,9 @@ impl NestingUiState {
                             if let Some(slot) = step_panels.get_mut(idx) {
                                 let old_stem = slot.file_stem.clone();
                                 let old_skip = slot.manual_skip;
+                                let old_nest_skip = slot.nest_skip;
                                 new_panel.manual_skip = old_skip;
+                                new_panel.nest_skip = old_nest_skip;
                                 if let Some(mut ov) = self.step_overrides.remove(&old_stem) {
                                     ov.status_reset = true;
                                     self.step_overrides.insert(new_panel.file_stem.clone(), ov);
@@ -4515,7 +4529,7 @@ impl NestingUiState {
     ) -> Vec<ActiveMaterialGroupInfo> {
         let mut map: HashMap<String, (f64, String, usize, f64)> = HashMap::new();
         for sp in step_panels {
-            if sp.manual_skip {
+            if sp.nest_skip {
                 continue;
             }
             let ov = self.step_overrides.get(&sp.file_stem);
@@ -6797,7 +6811,7 @@ impl NestingUiState {
     fn is_part_enabled(&self, part_id: u64, step_panels: &[LoadedStepPanel]) -> bool {
         if part_id >= STEP_PART_ID_BASE && part_id < DXF_PART_ID_BASE {
             let idx = (part_id - STEP_PART_ID_BASE) as usize;
-            return step_panels.get(idx).map(|p| !p.manual_skip).unwrap_or(true);
+            return step_panels.get(idx).map(|p| !p.nest_skip).unwrap_or(true);
         }
         self.dxf_entries
             .iter()
@@ -6810,7 +6824,7 @@ impl NestingUiState {
         if part_id >= STEP_PART_ID_BASE && part_id < DXF_PART_ID_BASE {
             let idx = (part_id - STEP_PART_ID_BASE) as usize;
             if let Some(p) = step_panels.get_mut(idx) {
-                p.manual_skip = true;
+                p.nest_skip = true;
                 return true;
             }
             return false;

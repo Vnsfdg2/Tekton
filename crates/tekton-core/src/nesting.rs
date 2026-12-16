@@ -252,6 +252,12 @@ pub struct NestInputPart {
     /// Końcowy (nominalny) wymiar szerokości bez naddatku (`Some(w)` gdy dodano naddatek; `None` = jak `width`).
     #[serde(default)]
     pub finish_width: Option<f64>,
+    /// Liczba krawędzi z przypisanym naddatkiem (0 = brak).
+    #[serde(default)]
+    pub allowance_count: usize,
+    /// Liczba krawędzi z przypisanym zacięciem/skosem (0 = brak).
+    #[serde(default)]
+    pub bevel_count: usize,
     pub thickness: f64,
     pub grain: GrainDirection,
     pub quantity: usize,
@@ -508,6 +514,19 @@ impl NestInputPart {
 
         let has_allowance_diff =
             (scene.width_x - orig_length).abs() > 0.2 || (scene.height_y - orig_width).abs() > 0.2;
+        let allowance_count = if !loaded.edge_allowances.is_empty() {
+            loaded.edge_allowances.len()
+        } else {
+            let mut cnt = 0usize;
+            if allow_l > 0.5 {
+                cnt += 1;
+            }
+            if allow_w > 0.5 {
+                cnt += 1;
+            }
+            cnt
+        };
+        let bevel_count = loaded.edge_bevels.len();
 
         Self {
             part_id,
@@ -517,6 +536,8 @@ impl NestInputPart {
             width: scene.height_y,
             finish_length: has_allowance_diff.then_some(orig_length),
             finish_width: has_allowance_diff.then_some(orig_width),
+            allowance_count,
+            bevel_count,
             thickness: panel_copy.thickness,
             grain: panel_copy.grain,
             quantity: quantity.max(1),
@@ -617,6 +638,8 @@ impl NestInputPart {
             mirror_override: Some(false),
             finish_length: None,
             finish_width: None,
+            allowance_count: 0,
+            bevel_count: 0,
             rotation_90_override: None,
             edges: EdgeBanding::default(),
             banded_outline: Vec::new(),
@@ -677,6 +700,8 @@ impl NestInputPart {
             mirror_override: None,
             finish_length: None,
             finish_width: None,
+            allowance_count: 0,
+            bevel_count: 0,
             rotation_90_override: None,
             edges: EdgeBanding::default(),
             banded_outline: Vec::new(),
@@ -762,6 +787,8 @@ impl NestInputPart {
             mirror_override: None,
             finish_length: None,
             finish_width: None,
+            allowance_count: 0,
+            bevel_count: 0,
             rotation_90_override: None,
             edges,
             banded_outline: Vec::new(),
@@ -4761,6 +4788,7 @@ mod tests {
             edge_manual: [false; 4],
             user_transforms: vec![],
             manual_skip: false,
+            nest_skip: false,
             route_override: None,
             csv_enrichment: crate::step_csv_pairing::StepCsvEnrichment::default(),
             edge_allowances: Vec::new(),
@@ -4876,6 +4904,7 @@ mod tests {
             edge_manual: [false; 4],
             user_transforms: vec![],
             manual_skip: false,
+            nest_skip: false,
             route_override: None,
             csv_enrichment: crate::step_csv_pairing::StepCsvEnrichment::default(),
             edge_allowances: Vec::new(),
@@ -4927,6 +4956,7 @@ mod tests {
             edge_manual: [false; 4],
             user_transforms: vec![],
             manual_skip: false,
+            nest_skip: false,
             route_override: None,
             csv_enrichment: crate::step_csv_pairing::StepCsvEnrichment::default(),
             edge_allowances: Vec::new(),

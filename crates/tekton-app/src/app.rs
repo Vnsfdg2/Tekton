@@ -3016,14 +3016,19 @@ impl NanxingStudioApp {
                             draw_icon(p, Icon::Search, ico_r, if is_focused { ACC_2 } else { TX_3 });
                         }
 
-                        let trail_w = if self.search_query.is_empty() { 46.0 } else { 24.0 };
+                        let active_search: &mut String = if self.nesting.mode_active {
+                            &mut self.nesting.search_query
+                        } else {
+                            &mut self.search_query
+                        };
+                        let trail_w = if active_search.is_empty() { 46.0 } else { 24.0 };
                         let edit_rect = egui::Rect::from_min_max(
                             egui::pos2(s_rect.left() + 26.0, s_rect.top() + 5.0),
                             egui::pos2(s_rect.right() - trail_w, s_rect.bottom() - 5.0),
                         );
                         let mut edit_ui = ui.new_child(egui::UiBuilder::new().max_rect(edit_rect));
                         let te_resp = edit_ui.add(
-                            egui::TextEdit::singleline(&mut self.search_query)
+                            egui::TextEdit::singleline(active_search)
                                 .id(s_id)
                                 .frame(false)
                                 .hint_text(RichText::new("Szukaj (nazwa, mat, klient, skos, 2D2K…)").color(TX_3))
@@ -3034,8 +3039,8 @@ impl NanxingStudioApp {
                             self.focus_search_next = false;
                         }
                         if te_resp.has_focus() && ctx.input(|i| i.key_pressed(Key::Escape)) {
-                            if !self.search_query.is_empty() {
-                                self.search_query.clear();
+                            if !active_search.is_empty() {
+                                active_search.clear();
                             }
                             te_resp.surrender_focus();
                         }
@@ -3046,7 +3051,7 @@ impl NanxingStudioApp {
                             );
                         }
 
-                        if self.search_query.is_empty() {
+                        if active_search.is_empty() {
                             let kbd_r = egui::Rect::from_center_size(
                                 egui::pos2(s_rect.right() - 24.0, s_rect.center().y),
                                 Vec2::new(38.0, 17.0),
@@ -3084,7 +3089,7 @@ impl NanxingStudioApp {
                                 ui_kit::set_hint(ctx, "Wyczyść filtr wyszukiwania");
                             }
                             if clr_resp.clicked() {
-                                self.search_query.clear();
+                                active_search.clear();
                             }
                         }
                     }
@@ -4073,14 +4078,17 @@ impl NanxingStudioApp {
                 ui.set_max_width(left_w);
 
                 if self.nesting.mode_active {
-                    if let Some(msg) = self.nesting.draw_left_panel_contents(
+                    let mut nest_q = std::mem::take(&mut self.nesting.search_query);
+                    let msg_opt = self.nesting.draw_left_panel_contents(
                         ui,
                         left_w,
                         &mut self.panels,
                         &mut self.selected_idx,
-                        &mut self.search_query,
+                        &mut nest_q,
                         &self.cfg,
-                    ) {
+                    );
+                    self.nesting.search_query = nest_q;
+                    if let Some(msg) = msg_opt {
                         self.set_status(msg);
                     }
                     return;

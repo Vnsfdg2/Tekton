@@ -1597,6 +1597,8 @@ mod tests {
             mirror_override: None,
             finish_length: None,
             finish_width: None,
+            allowance_count: 0,
+            bevel_count: 0,
             rotation_90_override: None,
             edges: EdgeBanding::default(),
             banded_outline: Vec::new(),

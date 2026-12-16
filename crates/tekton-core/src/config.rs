@@ -312,7 +312,7 @@ impl Default for AppConfig {
             nest_export_biesse_labels: true,
             nest_biesse_base_dir: r"C:\WNC\home\d_xnc\p_p\prog\bNest".to_string(),
             nest_biesse_label_name: "ACRON_01".to_string(),
-            nest_biesse_layout_name: "ACRON_1".to_string(),
+            nest_biesse_layout_name: "ACRON_2".to_string(),
             sticker_bar_thickness_px: 12,
             material_strip_words: "w kolorze, kolor, decor, dekor, płyta, wiórowa, laminowana, meblowa, kronospan, egger, swiss krono".to_string(),
             sticker_bar_offset_px: 6,

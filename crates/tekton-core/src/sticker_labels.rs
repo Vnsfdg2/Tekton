@@ -9,12 +9,13 @@
 //! - `<PROJEKT>\OUT\StdGrafic\DrwP1.jpg` … `DrwPN.jpg` (rysunek formatki z otworami,
 //!   frezami, strzałką słoja i paskami obrzeży w orientacji z `NanxingConvertert`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
+use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
 
@@ -104,7 +105,7 @@ impl Default for BiesseLabelExportOptions {
             project_name: "NESTING".to_string(),
             biesse_base_dir: r"C:\WNC\home\d_xnc\p_p\prog\bNest".to_string(),
             label_name: "ACRON_01".to_string(),
-            layout_name: "ACRON_1".to_string(),
+            layout_name: "ACRON_2".to_string(),
             label_width_mm: 100.0,
             label_height_mm: 80.0,
             manual_meta: BiesseManualMeta::default(),
@@ -230,6 +231,8 @@ struct DrwpEntry<'a> {
     width: f64,
     thickness: f64,
     meta: CsvPartMeta,
+    badge_edge_file: String,
+    badge_op_file: String,
     total_qty: usize,
 }
 
@@ -389,6 +392,18 @@ pub fn export_biesse_labels_package(
                 existing_id
             } else {
                 let new_id = drwp_entries.len() + 1;
+                let edge_code_clean = sanitize_label_field(&meta.zakladka);
+                let badge_edge_file = if edge_code_clean.is_empty() {
+                    "Badge_PUSTY.jpg".to_string()
+                } else {
+                    sanitize_badge_filename(None, &edge_code_clean)
+                };
+                let (allow_cnt, bevel_cnt) = resolve_part_allowance_and_bevel_counts(part);
+                let badge_op_text = format_op_badge_text(allow_cnt, bevel_cnt);
+                let badge_op_file = match badge_op_text.as_deref() {
+                    Some(txt) => sanitize_badge_filename(Some("OP"), txt),
+                    None => "Badge_PUSTY.jpg".to_string(),
+                };
                 drwp_index.insert(key, new_id);
                 drwp_entries.push(DrwpEntry {
                     drwp_id: new_id,
@@ -398,6 +413,8 @@ pub fn export_biesse_labels_package(
                     width: lpy,
                     thickness: lpz,
                     meta,
+                    badge_edge_file,
+                    badge_op_file,
                     total_qty: 1,
                 });
                 new_id
@@ -414,10 +431,42 @@ pub fn export_biesse_labels_package(
         per_sheet_placed.push(sheet_list);
     }
 
-    // 1. Wyrenderuj grafiki DrwP1.jpg .. DrwPN.jpg w <PROJEKT>\OUT\StdGrafic\
+    // 1. Wyrenderuj grafiki DrwP1.jpg .. DrwPN.jpg w <PROJEKT>\Naklejki\
     for entry in &drwp_entries {
         let img_path = graphics_dir.join(format!("DrwP{}.jpg", entry.drwp_id));
         render_drwp_jpeg(entry, &opts.gfx, &img_path)?;
+    }
+
+    // 1b. Wyrenderuj unikalne grafiki badge'y (kod obrzeża -> Draw_2, uwagi naddatek/zacięcie -> Draw_3)
+    //     oraz wspólny pusty biały prostokąt (Badge_PUSTY.jpg) dla formatek bez kodu / bez uwag.
+    let mut rendered_badges: HashSet<String> = HashSet::new();
+    for entry in &drwp_entries {
+        if rendered_badges.insert(entry.badge_edge_file.clone()) {
+            let edge_text = sanitize_label_field(&entry.meta.zakladka);
+            let label = if edge_text.is_empty() {
+                None
+            } else {
+                Some(edge_text.as_str())
+            };
+            render_badge_jpeg(
+                label,
+                350,
+                115,
+                58.0,
+                &graphics_dir.join(&entry.badge_edge_file),
+            )?;
+        }
+        if rendered_badges.insert(entry.badge_op_file.clone()) {
+            let (allow_cnt, bevel_cnt) = resolve_part_allowance_and_bevel_counts(entry.part);
+            let op_text = format_op_badge_text(allow_cnt, bevel_cnt);
+            render_badge_jpeg(
+                op_text.as_deref(),
+                1140,
+                68,
+                38.0,
+                &graphics_dir.join(&entry.badge_op_file),
+            )?;
+        }
     }
 
     // Ścieżki widziane przez maszynę Biesse (LPrint):
@@ -919,10 +968,188 @@ pub fn render_part_sticker_preview_rgb(
         width: part.width.max(10.0),
         thickness: part.thickness.max(1.0),
         meta,
+        badge_edge_file: String::new(),
+        badge_op_file: String::new(),
         total_qty: part.quantity.max(1),
     };
     let img = render_drwp_image(&entry, gfx);
     (img, ec)
+}
+
+fn resolve_part_allowance_and_bevel_counts(part: Option<&NestInputPart>) -> (usize, usize) {
+    let Some(p) = part else {
+        return (0, 0);
+    };
+    let allow = if p.allowance_count > 0 {
+        p.allowance_count
+    } else if p.finish_length.is_some_and(|fl| (p.length - fl).abs() > 0.5)
+        || p.finish_width.is_some_and(|fw| (p.width - fw).abs() > 0.5)
+        || p.name.contains("[+")
+        || p.name.to_ascii_lowercase().contains("naddatek")
+    {
+        1
+    } else {
+        0
+    };
+    (allow, p.bevel_count)
+}
+
+fn format_op_badge_text(allowance_count: usize, bevel_count: usize) -> Option<String> {
+    let fmt_part = |label: &str, cnt: usize| -> String {
+        if cnt <= 1 {
+            label.to_string()
+        } else {
+            format!("{label} {cnt}x")
+        }
+    };
+    match (allowance_count, bevel_count) {
+        (0, 0) => None,
+        (a, 0) => Some(format!("UWAGA: {}", fmt_part("NADDATEK", a))),
+        (0, b) => Some(format!("UWAGA: {}", fmt_part("ZACIECIE", b))),
+        (a, b) => Some(format!(
+            "UWAGA: {} + {}",
+            fmt_part("NADDATEK", a),
+            fmt_part("ZACIECIE", b)
+        )),
+    }
+}
+
+fn sanitize_badge_filename(prefix: Option<&str>, text: &str) -> String {
+    let mut slug = String::with_capacity(text.len());
+    let mut prev_under = false;
+    for ch in text.trim().chars() {
+        let mapped = match ch {
+            'ą' | 'Ą' => 'A',
+            'ć' | 'Ć' => 'C',
+            'ę' | 'Ę' => 'E',
+            'ł' | 'Ł' => 'L',
+            'ń' | 'Ń' => 'N',
+            'ó' | 'Ó' => 'O',
+            'ś' | 'Ś' => 'S',
+            'ź' | 'Ź' | 'ż' | 'Ż' => 'Z',
+            c if c.is_ascii_alphanumeric() => c.to_ascii_uppercase(),
+            _ => '_',
+        };
+        if mapped == '_' {
+            if !prev_under && !slug.is_empty() {
+                slug.push('_');
+                prev_under = true;
+            }
+        } else {
+            slug.push(mapped);
+            prev_under = false;
+        }
+    }
+    let slug = slug.trim_matches('_');
+    let body = if slug.is_empty() { "PUSTY" } else { slug };
+    match prefix {
+        Some(p) if !p.is_empty() => format!("Badge_{p}_{body}.jpg"),
+        _ => format!("Badge_{body}.jpg"),
+    }
+}
+
+fn load_badge_font() -> Option<FontArc> {
+    const CANDIDATES: &[&str] = &[
+        r"C:\Windows\Fonts\arialbd.ttf",
+        r"C:\Windows\Fonts\seguisb.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    ];
+    for path in CANDIDATES {
+        if let Ok(bytes) = fs::read(path) {
+            if let Ok(font) = FontArc::try_from_vec(bytes) {
+                return Some(font);
+            }
+        }
+    }
+    None
+}
+
+fn render_badge_jpeg(
+    text: Option<&str>,
+    width: u32,
+    height: u32,
+    max_font_px: f32,
+    out_path: &Path,
+) -> Result<(), String> {
+    let label = text.map(str::trim).filter(|s| !s.is_empty());
+    let mut img = if label.is_none() {
+        RgbImage::from_pixel(width, height, Rgb([255, 255, 255]))
+    } else {
+        RgbImage::from_pixel(width, height, Rgb([0, 0, 0]))
+    };
+
+    if let Some(txt) = label {
+        if let Some(font) = load_badge_font() {
+            let pad_x = 20.0_f32;
+            let max_w = (width as f32 - pad_x).max(20.0);
+            let mut font_size = max_font_px.min(height as f32 * 0.72);
+            let measure_w = |sz: f32| -> (f32, f32, f32) {
+                let scaled = font.as_scaled(PxScale::from(sz));
+                let mut pen_x = 0.0_f32;
+                let mut prev: Option<ab_glyph::GlyphId> = None;
+                for ch in txt.chars() {
+                    let gid = scaled.glyph_id(ch);
+                    if let Some(p) = prev {
+                        pen_x += scaled.kern(p, gid);
+                    }
+                    pen_x += scaled.h_advance(gid);
+                    prev = Some(gid);
+                }
+                (pen_x, scaled.ascent(), scaled.descent())
+            };
+            let (mut text_w, mut ascent, mut descent) = measure_w(font_size);
+            if text_w > max_w && text_w > 1.0 {
+                font_size *= max_w / text_w;
+                let m = measure_w(font_size);
+                text_w = m.0;
+                ascent = m.1;
+                descent = m.2;
+            }
+            let scaled = font.as_scaled(PxScale::from(font_size));
+            let start_x = ((width as f32 - text_w) * 0.5).max(4.0);
+            let baseline_y = (height as f32 + ascent + descent) * 0.5;
+            let mut pen_x = start_x;
+            let mut prev: Option<ab_glyph::GlyphId> = None;
+            for ch in txt.chars() {
+                let gid = scaled.glyph_id(ch);
+                if let Some(p) = prev {
+                    pen_x += scaled.kern(p, gid);
+                }
+                let glyph = gid.with_scale_and_position(
+                    PxScale::from(font_size),
+                    ab_glyph::point(pen_x, baseline_y),
+                );
+                if let Some(outlined) = font.outline_glyph(glyph) {
+                    let bb = outlined.px_bounds();
+                    outlined.draw(|gx, gy, cov| {
+                        let px = bb.min.x as i32 + gx as i32;
+                        let py = bb.min.y as i32 + gy as i32;
+                        if px >= 0 && py >= 0 && (px as u32) < width && (py as u32) < height {
+                            let c = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            let cur = img.get_pixel(px as u32, py as u32).0[0];
+                            let v = cur.max(c);
+                            img.put_pixel(px as u32, py as u32, Rgb([v, v, v]));
+                        }
+                    });
+                }
+                pen_x += scaled.h_advance(gid);
+                prev = Some(gid);
+            }
+        }
+    }
+
+    let file = fs::File::create(out_path)
+        .map_err(|e| format!("Nie można utworzyć '{}': {e}", out_path.display()))?;
+    let mut writer = BufWriter::new(file);
+    let mut enc = JpegEncoder::new_with_quality(&mut writer, 95);
+    enc.encode(
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        image::ExtendedColorType::Rgb8,
+    )
+    .map_err(|e| format!("Błąd kodowania JPEG '{}': {e}", out_path.display()))?;
+    Ok(())
 }
 
 fn render_drwp_jpeg(
@@ -1718,7 +1945,7 @@ fn write_custom_info_xml(out: &mut String, meta: &CsvPartMeta, inline: bool) {
         ("ORDER_ID", sanitize_label_field(&meta.order_id)),
         ("CUSTOM_DESCR_4", sanitize_label_field(tmpl)),
         ("CUSTOM_DESCR_3", sanitize_label_field(&meta.order_no)),
-        ("CUSTOM_DESCR_5", String::new()),
+        ("CUSTOM_DESCR_5", sanitize_label_field(&meta.cabinet_no)),
         ("CUSTOM_DESCR_7", sanitize_label_field(&meta.actual_material)),
         ("CUSTOM_DESCR_8", sanitize_label_field(&meta.file_name)),
         ("CUSTOM_DESCR_9", sanitize_label_field(&meta.cabinet_no)),
@@ -2338,6 +2565,8 @@ fn build_cutlist_lbl_xml(
             entry.meta.material_base.as_str()
         };
         let draw1 = format!(r".bNest\{project_name}\DrwP{id}.jpg");
+        let draw2 = format!(r".bNest\{project_name}\{}", entry.badge_edge_file);
+        let draw3 = format!(r".bNest\{project_name}\{}", entry.badge_op_file);
         let info2 = format!(
             "LPX={} LPY={} LPZ={}",
             fmt_coord(entry.length),
@@ -2347,7 +2576,7 @@ fn build_cutlist_lbl_xml(
         let _ = write!(
             xml,
             "  <Part id=\"P{id}\" qMin=\"{}\" L=\"{}\" W=\"{}\" MatNo=\"1\" Material=\"{}\" \
-             Draw_1=\"{}\" Draw_2=\"\" IDesc=\"P{id}\" InfoDraw_1=\"{}\" InfoDraw_2=\"{}\" \
+             Draw_1=\"{}\" Draw_2=\"{}\" Draw_3=\"{}\" IDesc=\"P{id}\" InfoDraw_1=\"{}\" InfoDraw_2=\"{}\" \
              ClientNest=\"{}\" JobNest=\"{}\" CabInfo=\"{}\" CabCode=\"{}\" StackingLayout=\"\" \
              MatEdgeUp=\"{}\" MatEdgeLo=\"{}\" MatEdgeL=\"{}\" MatEdgeR=\"{}\" ComplPrgName01=\"\" />\r\n",
             entry.total_qty,
@@ -2355,6 +2584,8 @@ fn build_cutlist_lbl_xml(
             fmt_coord(entry.width),
             xml_escape(&sanitize_label_field(mat)),
             xml_escape(&draw1),
+            xml_escape(&draw2),
+            xml_escape(&draw3),
             xml_escape(&sanitize_label_field(tmpl)),
             xml_escape(&sanitize_label_field(&info2)),
             xml_escape(&sanitize_label_field(&entry.meta.client)),
@@ -2481,7 +2712,8 @@ fn build_deploy_bat(project_name: &str, biesse_base_dir: &str) -> String {
         if exist \"%SRC%%PROJ%.xml\" copy /Y \"%SRC%%PROJ%.xml\" \"%DST_BNEST%\\%PROJ%\\OUT\\\" >nul\r\n\
         if exist \"%SRC%%PROJ%.mno\" copy /Y \"%SRC%%PROJ%.mno\" \"%DST_BNEST%\\%PROJ%\\OUT\\\" >nul\r\n\
         if exist \"%SRC%DrwP*.jpg\" copy /Y \"%SRC%DrwP*.jpg\" \"%DST_BNEST%\\%PROJ%\\OUT\\StdGrafic\\\" >nul\r\n\
-        echo [OK] .xml/.mno + DrwP*.jpg -^> %DST_BNEST%\\%PROJ%\\OUT\\\r\n\
+        if exist \"%SRC%Badge_*.jpg\" copy /Y \"%SRC%Badge_*.jpg\" \"%DST_BNEST%\\%PROJ%\\OUT\\StdGrafic\\\" >nul\r\n\
+        echo [OK] .xml/.mno + DrwP*.jpg + Badge_*.jpg -^> %DST_BNEST%\\%PROJ%\\OUT\\\r\n\
         goto check_progetti\r\n\
         :no_bnest\r\n\
         echo [POMINIETO] Nie znaleziono folderu bazowego bNest\r\n\
@@ -2508,7 +2740,8 @@ fn build_deploy_bat(project_name: &str, biesse_base_dir: &str) -> String {
         if \"%DST_STD%\"==\"\" goto no_stdgrafic\r\n\
         if not exist \"%DST_STD%\\bNest\\%PROJ%\" mkdir \"%DST_STD%\\bNest\\%PROJ%\"\r\n\
         if exist \"%SRC%DrwP*.jpg\" copy /Y \"%SRC%DrwP*.jpg\" \"%DST_STD%\\bNest\\%PROJ%\\\" >nul\r\n\
-        echo [OK] DrwP*.jpg -^> %DST_STD%\\bNest\\%PROJ%\\\r\n\
+        if exist \"%SRC%Badge_*.jpg\" copy /Y \"%SRC%Badge_*.jpg\" \"%DST_STD%\\bNest\\%PROJ%\\\" >nul\r\n\
+        echo [OK] DrwP*.jpg + Badge_*.jpg -^> %DST_STD%\\bNest\\%PROJ%\\\r\n\
         goto done\r\n\
         :no_stdgrafic\r\n\
         echo [POMINIETO] Nie znaleziono folderu StdGrafic\r\n\
@@ -2562,8 +2795,10 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
                 has_asymmetric_ops: false,
                 mirror_override: None,
                 finish_length: None,
-            finish_width: None,
-            rotation_90_override: None,
+                finish_width: None,
+                allowance_count: 0,
+                bevel_count: 0,
+                rotation_90_override: None,
                 edges: EdgeBanding {
                     face1_bottom: 0.8,
                     face2_top: 0.0,
@@ -2619,8 +2854,10 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
                 has_asymmetric_ops: false,
                 mirror_override: None,
                 finish_length: None,
-            finish_width: None,
-            rotation_90_override: None,
+                finish_width: None,
+                allowance_count: 0,
+                bevel_count: 0,
+                rotation_90_override: None,
                 edges: EdgeBanding::default(),
                 banded_outline: vec![],
                 route: None,
@@ -2708,7 +2945,7 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
             project_name: "TEST_ACRON_01".to_string(),
             biesse_base_dir: r"C:\WNC\home\d_xnc\p_p\prog\bNest".to_string(),
             label_name: "ACRON_01".to_string(),
-            layout_name: "ACRON_1".to_string(),
+            layout_name: "ACRON_2".to_string(),
             label_width_mm: 100.0,
             label_height_mm: 80.0,
             manual_meta: BiesseManualMeta::default(),
@@ -2769,7 +3006,7 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
         assert!(lbl.contains(r#"MatEdgeLo="S1_03_Bok_prawy""#));
         assert!(lbl.contains(r#"MatEdgeL="S1_03""#));
         assert!(lbl.contains(r#"<Solution NPatterns="2">"#));
-        assert!(lbl.contains(r#"<Labeling LabelLayout="ACRON_1" PrintDrop="0" PrintPattern="0" />"#));
+        assert!(lbl.contains(r#"<Labeling LabelLayout="ACRON_2" PrintDrop="0" PrintPattern="0" />"#));
 
         // Test sanityzacji 40 znaków i znaków specjalnych
         let san = sanitize_label_field("wycięcie 170 × 225 mm – otwór/kabli (bardzo długi opis testowy)");
@@ -2828,6 +3065,8 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
             mirror_override: None,
             finish_length: None,
             finish_width: None,
+            allowance_count: 0,
+            bevel_count: 0,
             rotation_90_override: None,
             edges: EdgeBanding::default(),
             banded_outline: tri,
@@ -2882,6 +3121,8 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
             mirror_override: None,
             finish_length: Some(290.0),
             finish_width: None,
+            allowance_count: 1,
+            bevel_count: 0,
             rotation_90_override: None,
             edges: EdgeBanding::default(),
             banded_outline: vec![],
@@ -2943,5 +3184,201 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
             }
         }
         assert!(blacks > 5 && whites > 5, "Linia naddatku powinna być przerywana (blacks={blacks}, whites={whites})");
+    }
+
+    #[test]
+    fn generates_deduplicated_badges_and_blank_fallback() {
+        assert_eq!(format_op_badge_text(0, 0), None);
+        assert_eq!(
+            format_op_badge_text(1, 0).as_deref(),
+            Some("UWAGA: NADDATEK")
+        );
+        assert_eq!(
+            format_op_badge_text(2, 0).as_deref(),
+            Some("UWAGA: NADDATEK 2x")
+        );
+        assert_eq!(
+            format_op_badge_text(0, 1).as_deref(),
+            Some("UWAGA: ZACIECIE")
+        );
+        assert_eq!(
+            format_op_badge_text(0, 3).as_deref(),
+            Some("UWAGA: ZACIECIE 3x")
+        );
+        assert_eq!(
+            format_op_badge_text(1, 1).as_deref(),
+            Some("UWAGA: NADDATEK + ZACIECIE")
+        );
+        assert_eq!(
+            format_op_badge_text(2, 3).as_deref(),
+            Some("UWAGA: NADDATEK 2x + ZACIECIE 3x")
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "nanxing_biesse_badges_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut parts_map = HashMap::new();
+        parts_map.insert(
+            1,
+            NestInputPart {
+                part_id: 1,
+                name: "S1_01_Bok".to_string(),
+                material_group: "BIALA 18".to_string(),
+                length: 700.0,
+                width: 400.0,
+                finish_length: Some(690.0),
+                finish_width: Some(390.0),
+                allowance_count: 2,
+                bevel_count: 1,
+                thickness: 18.0,
+                grain: GrainDirection::None,
+                quantity: 1,
+                outer_contour: vec![[0.0, 0.0], [700.0, 0.0], [700.0, 400.0], [0.0, 400.0]],
+                inner_holes: vec![],
+                area_mm2: 280_000.0,
+                is_rectangular: true,
+                has_slanted_edge: false,
+                has_asymmetric_ops: false,
+                mirror_override: None,
+                rotation_90_override: None,
+                edges: EdgeBanding {
+                    face1_bottom: 0.8,
+                    face2_top: 0.8,
+                    face3_left: 0.8,
+                    face4_right: 0.8,
+                },
+                banded_outline: vec![],
+                route: None,
+                scene: DxfScene {
+                    width_x: 700.0,
+                    height_y: 400.0,
+                    layers: vec![],
+                    entities: vec![],
+                },
+            },
+        );
+        parts_map.insert(
+            2,
+            NestInputPart {
+                part_id: 2,
+                name: "S1_02_Polka".to_string(),
+                material_group: "BIALA 18".to_string(),
+                length: 500.0,
+                width: 300.0,
+                finish_length: None,
+                finish_width: None,
+                allowance_count: 0,
+                bevel_count: 0,
+                thickness: 18.0,
+                grain: GrainDirection::None,
+                quantity: 1,
+                outer_contour: vec![[0.0, 0.0], [500.0, 0.0], [500.0, 300.0], [0.0, 300.0]],
+                inner_holes: vec![],
+                area_mm2: 150_000.0,
+                is_rectangular: true,
+                has_slanted_edge: false,
+                has_asymmetric_ops: false,
+                mirror_override: None,
+                rotation_90_override: None,
+                edges: EdgeBanding {
+                    face1_bottom: 0.8,
+                    face2_top: 0.8,
+                    face3_left: 0.8,
+                    face4_right: 0.8,
+                },
+                banded_outline: vec![],
+                route: None,
+                scene: DxfScene {
+                    width_x: 500.0,
+                    height_y: 300.0,
+                    layers: vec![],
+                    entities: vec![],
+                },
+            },
+        );
+
+        let sheets = vec![NestedSheet {
+            sheet_index: 0,
+            material_group: "BIALA 18".to_string(),
+            sheet_length: 2800.0,
+            sheet_width: 2100.0,
+            trim_mm: 15.0,
+            placed: vec![
+                NestedPartInstance {
+                    part_id: 1,
+                    copy_index: 1,
+                    name: "S1_01_Bok".to_string(),
+                    reflected: false,
+                    rotation_deg: 0.0,
+                    tx: 15.0,
+                    ty: 15.0,
+                    transformed_contour: vec![],
+                    label_center: [365.0, 215.0],
+                    bbox_w: 700.0,
+                    bbox_h: 400.0,
+                    area_mm2: 280_000.0,
+                    paired_slant: false,
+                    inside_frame: false,
+                    frozen: false,
+                },
+                NestedPartInstance {
+                    part_id: 2,
+                    copy_index: 1,
+                    name: "S1_02_Polka".to_string(),
+                    reflected: false,
+                    rotation_deg: 0.0,
+                    tx: 750.0,
+                    ty: 15.0,
+                    transformed_contour: vec![],
+                    label_center: [1000.0, 165.0],
+                    bbox_w: 500.0,
+                    bbox_h: 300.0,
+                    area_mm2: 150_000.0,
+                    paired_slant: false,
+                    inside_frame: false,
+                    frozen: false,
+                },
+            ],
+            used_area_mm2: 430_000.0,
+            utilization_pct: 7.3,
+            waste_m2: 5.4,
+            mirrored_instances: 0,
+            paired_instances: 0,
+            frame_nested_instances: 0,
+            stock_sheet_id: None,
+            stock_sheet_name: None,
+            sheet_contour: None,
+            remnants: vec![],
+        }];
+
+        let opts = BiesseLabelExportOptions {
+            project_name: "PREFIX_PROJEKTU".to_string(),
+            ..BiesseLabelExportOptions::default()
+        };
+        let stats = export_biesse_labels_package(&tmp, None, &sheets, &parts_map, &opts)
+            .expect("export should succeed");
+
+        assert!(stats.graphics_dir.join("Badge_2K2D.jpg").exists());
+        assert!(stats
+            .graphics_dir
+            .join("Badge_OP_UWAGA_NADDATEK_2X_ZACIECIE.jpg")
+            .exists());
+        assert!(stats.graphics_dir.join("Badge_PUSTY.jpg").exists());
+
+        let lbl = fs::read_to_string(&stats.lbl_xml_path).unwrap();
+        assert!(lbl.contains(r#"LabelLayout="ACRON_2""#));
+        assert!(lbl.contains(r#"Draw_2=".bNest\PREFIX_PROJEKTU\Badge_2K2D.jpg""#));
+        assert!(lbl.contains(r#"Draw_3=".bNest\PREFIX_PROJEKTU\Badge_OP_UWAGA_NADDATEK_2X_ZACIECIE.jpg""#));
+        assert!(lbl.contains(r#"Draw_3=".bNest\PREFIX_PROJEKTU\Badge_PUSTY.jpg""#));
+        assert!(!lbl.contains(r#"CabCode="PREFIX_PROJEKTU""#));
+
+        let bat = fs::read_to_string(stats.group_dir.join("Wgraj_Naklejki.bat")).unwrap();
+        assert!(bat.contains("Badge_*.jpg"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

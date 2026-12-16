@@ -78,6 +78,8 @@ pub struct LoadedStepPanel {
     pub edge_manual: [bool; 4],
     pub user_transforms: Vec<PanelTransform>,
     pub manual_skip: bool,
+    /// Wykluczenie formatki wyłącznie z Nestingu (nie wpływa na eksport SCX / wiertarkę).
+    pub nest_skip: bool,
     /// `None` = automatyczna klasyfikacja trasy (`classify_panel_route`), `Some(r)` = ręczne nadpisanie przez operatora.
     pub route_override: Option<MachiningRoute>,
     /// Metadane wzbogacone z modułu parowania STEP ↔ CSV (opis, szafka, pomieszczenie, ilość, kod obrzeży 2D2K, naddatek do nestingu).
@@ -270,6 +272,7 @@ pub fn load_step_panel(
         edge_manual: [false; 4],
         user_transforms: Vec::new(),
         manual_skip: false,
+        nest_skip: false,
         route_override: None,
         csv_enrichment: crate::step_csv_pairing::StepCsvEnrichment::default(),
         edge_allowances: Vec::new(),
@@ -1111,6 +1114,7 @@ mod tests {
             edge_manual: [false; 4],
             user_transforms: Vec::new(),
             manual_skip: false,
+        nest_skip: false,
             route_override: None,
             csv_enrichment: crate::step_csv_pairing::StepCsvEnrichment::default(),
             edge_allowances: Vec::new(),
@@ -1558,6 +1562,7 @@ mod tests {
             edge_manual: [false; 4],
             user_transforms: vec![],
             manual_skip: false,
+        nest_skip: false,
             route_override: None,
             csv_enrichment: crate::step_csv_pairing::StepCsvEnrichment::default(),
             edge_allowances: Vec::new(),

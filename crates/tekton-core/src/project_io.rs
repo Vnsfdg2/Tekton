@@ -38,6 +38,8 @@ pub struct SavedPartState {
     pub edge_manual: [bool; 4],
     pub user_transforms: Vec<PanelTransform>,
     pub manual_skip: bool,
+    #[serde(default)]
+    pub nest_skip: bool,
     pub route_override: Option<MachiningRoute>,
     pub csv_enrichment: StepCsvEnrichment,
     pub edge_allowances: Vec<EdgeAllowance>,
@@ -72,6 +74,7 @@ impl Default for SavedPartState {
             edge_manual: [false; 4],
             user_transforms: Vec::new(),
             manual_skip: false,
+            nest_skip: false,
             route_override: None,
             csv_enrichment: StepCsvEnrichment::default(),
             edge_allowances: Vec::new(),
@@ -94,6 +97,7 @@ impl SavedPartState {
             edge_manual: panel.edge_manual,
             user_transforms: panel.user_transforms.clone(),
             manual_skip: panel.manual_skip,
+            nest_skip: panel.nest_skip,
             route_override: panel.route_override,
             csv_enrichment: panel.csv_enrichment.clone(),
             edge_allowances: panel.edge_allowances.clone(),
@@ -115,6 +119,7 @@ impl SavedPartState {
             edge_manual: self.edge_manual,
             user_transforms: self.user_transforms,
             manual_skip: self.manual_skip,
+            nest_skip: self.nest_skip,
             route_override: self.route_override,
             csv_enrichment: self.csv_enrichment,
             edge_allowances: self.edge_allowances,
@@ -573,6 +578,8 @@ pub struct SavedFormatkaPart {
     pub grain: GrainDirection,
     pub user_transforms: Vec<PanelTransform>,
     pub manual_skip: bool,
+    #[serde(default)]
+    pub nest_skip: bool,
     pub route_override: Option<MachiningRoute>,
     pub edge_allowances: Vec<EdgeAllowance>,
     pub slant_strips: Vec<SlantStrip>,
@@ -594,6 +601,7 @@ impl Default for SavedFormatkaPart {
             grain: GrainDirection::None,
             user_transforms: Vec::new(),
             manual_skip: false,
+            nest_skip: false,
             route_override: None,
             edge_allowances: Vec::new(),
             slant_strips: Vec::new(),
@@ -651,6 +659,7 @@ impl SavedFormatkaPart {
             grain: panel.dxf_program.grain,
             user_transforms: panel.user_transforms.clone(),
             manual_skip: panel.manual_skip,
+            nest_skip: panel.nest_skip,
             route_override: panel.route_override,
             edge_allowances: panel.edge_allowances.clone(),
             slant_strips: panel.slant_strips.clone(),
@@ -715,6 +724,7 @@ impl SavedFormatkaPart {
         }
 
         panel.manual_skip = self.manual_skip;
+        panel.nest_skip = self.nest_skip;
         panel.route_override = self.route_override;
         panel.edge_allowances = self.edge_allowances.clone();
         panel.slant_strips = self.slant_strips.clone();
