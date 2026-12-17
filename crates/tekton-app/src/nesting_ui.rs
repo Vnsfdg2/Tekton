@@ -5456,14 +5456,22 @@ impl NestingUiState {
         } else if !active_groups.is_empty() {
             self.popover_selected_group = Some(active_groups[0].key.clone());
         }
-        let is_dnd_active = egui::DragAndDrop::has_any_payload(ctx);
+        let ctrl_held = ctx.input(|i| i.modifiers.ctrl);
+        let drag_full_active = egui::DragAndDrop::payload::<SheetDndPayload>(ctx)
+            .is_some_and(|p| p.kind == StockSheetKind::Full);
+        if sheet_pop_open {
+            ui_kit::set_hint(
+                ctx,
+                "Przeciągnij płytę lub resztkę na grupę · Przytrzymaj CTRL przy przeciąganiu pełnej płyty, aby przypisać ją do wszystkich aktywnych grup",
+            );
+        }
         show_popover(
             ctx,
             "nest_sheet_format_popover",
             &mut sheet_pop_open,
             sheet_btn_rect,
             452.0,
-            !is_dnd_active,
+            true,
             |ui| {
                 let mut persist_sheets = false;
                 let mut delete_sheet_id: Option<u64> = None;
@@ -6007,10 +6015,11 @@ impl NestingUiState {
                                 );
                                 ui.painter().rect_filled(lr, 0.0, ACC);
                             }
-                            if grp_resp
-                                .response
-                                .dnd_hover_payload::<SheetDndPayload>()
-                                .is_some()
+                            if (ctrl_held && drag_full_active)
+                                || grp_resp
+                                    .response
+                                    .dnd_hover_payload::<SheetDndPayload>()
+                                    .is_some()
                             {
                                 ui.painter().rect_stroke(
                                     grp_resp.response.rect,
@@ -6048,7 +6057,13 @@ impl NestingUiState {
                     });
 
                 for (k, pl) in drop_actions {
-                    self.apply_sheet_drop_to_group(&k, &pl);
+                    if ctrl_held && pl.kind == StockSheetKind::Full {
+                        for g in &active_groups {
+                            self.apply_sheet_drop_to_group(&g.key, &pl);
+                        }
+                    } else {
+                        self.apply_sheet_drop_to_group(&k, &pl);
+                    }
                 }
                 if let Some(k) = select_group_act {
                     self.use_global_default_sheet = false;

@@ -1603,6 +1603,7 @@ mod tests {
             edges: EdgeBanding::default(),
             banded_outline: Vec::new(),
             route: None,
+            nesting_cutout_bboxes: Vec::new(),
             scene: DxfScene {
                 width_x: w,
                 height_y: h,

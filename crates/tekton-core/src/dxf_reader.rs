@@ -882,7 +882,7 @@ fn point_in_poly_simple(pt: [f64; 2], poly: &[[f64; 2]]) -> bool {
     inside
 }
 
-fn make_circle_dxf_vertices(cx: f64, cy: f64, radius: f64) -> Vec<DxfVertex> {
+pub fn make_circle_dxf_vertices(cx: f64, cy: f64, radius: f64) -> Vec<DxfVertex> {
     let b = (std::f64::consts::FRAC_PI_8).tan();
     vec![
         DxfVertex::with_bulge(cx, cy - radius, b),

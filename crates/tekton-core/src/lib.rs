@@ -97,9 +97,84 @@ pub struct LoadedStepPanel {
 }
 
 impl LoadedStepPanel {
-    /// Automatyczna trasa technologiczna wynikająca z wykrytych operacji.
+    /// Czy formatka posiada dwa zacięcia po przeciwnych stronach (ze STEP 3D i/lub z ręcznych `edge_bevels`).
+    /// Gdy ma 2 zacięcia po przeciwnych stronach i otwory pionowe, musi iść na wiertarkę Nanxing (`DrillMachine`),
+    /// bo formatkę przycina się na pile formatowej przed wierceniem.
+    pub fn has_opposite_bevels(&self) -> bool {
+        let mut normals: Vec<[f64; 2]> = Vec::new();
+
+        // 1. Zacięcia wykryte w bryle 3D STEP
+        if let Some(ref solid) = self.solid {
+            let profs = solid.extract_side_profiles();
+            let profs_merged = crate::step_csv_pairing::apply_manual_bevels_to_profiles(
+                profs,
+                &self.edge_bevels,
+                self.dxf_program.length,
+                self.dxf_program.width,
+            );
+            if (profs_merged.xz.min_bevel_deg.is_some() && profs_merged.xz.max_bevel_deg.is_some())
+                || (profs_merged.yz.min_bevel_deg.is_some()
+                    && profs_merged.yz.max_bevel_deg.is_some())
+            {
+                return true;
+            }
+            normals.extend(solid.beveled_2d_normals());
+        }
+
+        // 2. Ręcznie dodane zacięcia na bokach prostych i skośnych
+        let outline = &self.program.outline;
+        let ccw = crate::model::loop_signed_area_2d(outline) >= 0.0;
+        for b in &self.edge_bevels {
+            let nrm = match b.face {
+                1 => Some([0.0, 1.0]),
+                2 => Some([0.0, -1.0]),
+                3 => Some([1.0, 0.0]),
+                4 => Some([-1.0, 0.0]),
+                _ => b.seg_idx.and_then(|si| {
+                    let n = outline.len();
+                    if n < 3 || si >= n {
+                        return None;
+                    }
+                    let a = outline[si];
+                    let bpt = outline[(si + 1) % n];
+                    let dx = bpt.x - a.x;
+                    let dy = bpt.y - a.y;
+                    let len = dx.hypot(dy);
+                    if len < 1.0 {
+                        return None;
+                    }
+                    let (ux, uy) = (dx / len, dy / len);
+                    if ccw {
+                        Some([uy, -ux])
+                    } else {
+                        Some([-uy, ux])
+                    }
+                }),
+            };
+            if let Some(v) = nrm {
+                normals.push(v);
+            }
+        }
+
+        for i in 0..normals.len() {
+            for j in (i + 1)..normals.len() {
+                let dot = normals[i][0] * normals[j][0] + normals[i][1] * normals[j][1];
+                if dot < -0.7 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Automatyczna trasa technologiczna wynikająca z wykrytych operacji oraz reguły dwóch przeciwnych zacięć.
     pub fn auto_route(&self) -> MachiningRoute {
-        classify_panel_route(&self.program)
+        let base = classify_panel_route(&self.program);
+        if base == MachiningRoute::NestingDrill && self.has_opposite_bevels() {
+            MachiningRoute::DrillMachine
+        } else {
+            base
+        }
     }
 
     /// Obowiązująca trasa technologiczna (uwzględnia ręczne nadpisanie `route_override`).
@@ -1616,5 +1691,145 @@ mod tests {
         );
         assert_eq!(updated, 1);
         assert_eq!(doc.rows[0][25], "Wiertarka");
+    }
+
+    #[test]
+    fn opposite_bevels_promote_nesting_drill_to_drill_machine() {
+        use crate::model::{GrainDirection, MachiningRoute, Operation, PanelProgram, Point2, Vec3};
+        use crate::step_csv_pairing::EdgeBevel;
+        use crate::step_parser::{NormalizedStepSolid, StepPlaneFace};
+
+        let vdrill = PanelProgram {
+            id: "SZ-01-15".into(),
+            name: "SZ-01-15_Wieniec_gorny".into(),
+            length: 948.5,
+            width: 745.2,
+            thickness: 18.0,
+            material: None,
+            grain: GrainDirection::Length,
+            outline: vec![
+                Point2::new(0.0, 0.0),
+                Point2::new(948.5, 0.0),
+                Point2::new(948.5, 745.2),
+                Point2::new(0.0, 745.2),
+            ],
+            operations: vec![Operation::VerticalDrill {
+                face: 5,
+                x: 40.0,
+                y: 37.0,
+                diameter: 5.0,
+                depth: 13.0,
+                is_through: false,
+            }],
+            edges: crate::model::EdgeBanding::default(),
+            warnings: vec![],
+            flipped_top_bottom: false,
+        };
+
+        let make_loaded = |prog: PanelProgram, bevels: Vec<EdgeBevel>, solid: Option<NormalizedStepSolid>| super::LoadedStepPanel {
+            source_path: None,
+            file_stem: prog.name.clone(),
+            solid,
+            program: prog.clone(),
+            dxf_program: prog,
+            auto_z_rot_steps: 0,
+            edge_manual: [false; 4],
+            user_transforms: vec![],
+            manual_skip: false,
+            nest_skip: false,
+            route_override: None,
+            csv_enrichment: crate::step_csv_pairing::StepCsvEnrichment::default(),
+            edge_allowances: Vec::new(),
+            slant_strips: Vec::new(),
+            edge_bevels: bevels,
+            surface_face: crate::step_csv_pairing::SurfaceFace::None,
+            edge_order_override: None,
+        };
+
+        // 1. Jedno zacięcie -> zostaje Wiercenie Nesting
+        let one_bevel = make_loaded(
+            vdrill.clone(),
+            vec![EdgeBevel {
+                seg_idx: None,
+                face: 3,
+                angle_deg: 53.0,
+                positive: true,
+                had_edge_band: false,
+            }],
+            None,
+        );
+        assert_eq!(one_bevel.auto_route(), MachiningRoute::NestingDrill);
+
+        // 2. Dwa sąsiednie zacięcia (F1 i F3) -> zostaje Wiercenie Nesting
+        let adj_bevels = make_loaded(
+            vdrill.clone(),
+            vec![
+                EdgeBevel { seg_idx: None, face: 1, angle_deg: 53.0, positive: true, had_edge_band: false },
+                EdgeBevel { seg_idx: None, face: 3, angle_deg: 53.0, positive: false, had_edge_band: false },
+            ],
+            None,
+        );
+        assert_eq!(adj_bevels.auto_route(), MachiningRoute::NestingDrill);
+
+        // 3. Dwa zacięcia po przeciwnych stronach (F3 pozytywnie, F4 negatywnie) -> Wiertarka Nanxing!
+        let opp_bevels = make_loaded(
+            vdrill.clone(),
+            vec![
+                EdgeBevel { seg_idx: None, face: 3, angle_deg: 53.0, positive: true, had_edge_band: false },
+                EdgeBevel { seg_idx: None, face: 4, angle_deg: 53.0, positive: false, had_edge_band: false },
+            ],
+            None,
+        );
+        assert!(opp_bevels.has_opposite_bevels());
+        assert_eq!(opp_bevels.auto_route(), MachiningRoute::DrillMachine);
+        assert_eq!(opp_bevels.effective_route(), MachiningRoute::DrillMachine);
+
+        // 4. Dwa przeciwne zacięcia wykryte bezpośrednio z bryły STEP 3D (bez ręcznych edge_bevels)
+        let solid_opp = NormalizedStepSolid {
+            product_name: Some("WIENIEC_SKOS".into()),
+            length: 948.5,
+            width: 745.2,
+            thickness: 18.0,
+            outline: vdrill.outline.clone(),
+            cylinders: vec![],
+            planes: vec![
+                StepPlaneFace {
+                    face_id: 10,
+                    origin: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+                    normal: Vec3 { x: -0.7986, y: 0.0, z: 0.6018 },
+                    outward_normal: Vec3 { x: -0.7986, y: 0.0, z: 0.6018 },
+                    vertices: vec![Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 13.5, y: 0.0, z: 18.0 }],
+                    outer_loop_2d: None,
+                    inner_loops_2d: vec![],
+                    has_edge_banding: false,
+                },
+                StepPlaneFace {
+                    face_id: 11,
+                    origin: Vec3 { x: 948.5, y: 0.0, z: 0.0 },
+                    normal: Vec3 { x: 0.7986, y: 0.0, z: -0.6018 },
+                    outward_normal: Vec3 { x: 0.7986, y: 0.0, z: -0.6018 },
+                    vertices: vec![Vec3 { x: 948.5, y: 0.0, z: 0.0 }, Vec3 { x: 935.0, y: 0.0, z: 18.0 }],
+                    outer_loop_2d: None,
+                    inner_loops_2d: vec![],
+                    has_edge_banding: false,
+                },
+            ],
+        };
+        let step_opp = make_loaded(vdrill.clone(), vec![], Some(solid_opp));
+        assert!(step_opp.has_opposite_bevels());
+        assert_eq!(step_opp.auto_route(), MachiningRoute::DrillMachine);
+
+        // 5. Pusta formatka bez otworów (CutOnly) z dwoma zacięciami zostaje Tylko rozkrój
+        let mut cut_only = vdrill;
+        cut_only.operations.clear();
+        let cut_opp = make_loaded(
+            cut_only,
+            vec![
+                EdgeBevel { seg_idx: None, face: 1, angle_deg: 53.0, positive: true, had_edge_band: false },
+                EdgeBevel { seg_idx: None, face: 2, angle_deg: 53.0, positive: false, had_edge_band: false },
+            ],
+            None,
+        );
+        assert_eq!(cut_opp.auto_route(), MachiningRoute::CutOnly);
     }
 }

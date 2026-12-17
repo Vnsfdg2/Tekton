@@ -17,6 +17,7 @@ use std::fmt::Write as _;
 use crate::cix_planner::{CixSheetPlan, polygon_signed_area};
 use crate::code_pattern::detect_batch_code_pattern;
 use crate::config::{AppConfig, CixDrillEntry};
+use crate::dxf_reader::make_circle_dxf_vertices;
 use crate::dxf_writer::{DxfEntity, tessellate_dxf_polyline, transform_dxf_entity_ex};
 use crate::model::MachiningRoute;
 use crate::nesting::{NestInputPart, NestedSheet};
@@ -167,6 +168,19 @@ pub struct CixGrooveOp {
     pub tnm: String,
 }
 
+/// Wewnętrzne wycięcie przelotowe (`ROUTG CRC=5 CW THR=1`) wykonywane frezem rozkrojowym
+/// (np. otwory przelotowe > Ø14 mm lub kieszenie oznaczone „Wytnij w Nestingu”).
+#[derive(Debug, Clone)]
+pub struct CixInnerCutoutOp {
+    pub op_id: String,
+    pub part_name: String,
+    pub layer: String,
+    /// Zamknięta pętla w kierunku **CW** (zgodnie ze wskazówkami zegara).
+    pub cw_points: Vec<[f64; 2]>,
+    pub tnm: String,
+    pub dp: f64,
+}
+
 /// Geometria pomocnicza rysowana w `.CIX` (`GEO`) bez operacji obróbczej (np. otwory formatek idących na wiertarkę Nanxing).
 #[derive(Debug, Clone)]
 pub enum CixRefGeom {
@@ -191,6 +205,7 @@ pub struct CixSheetOpsSummary {
     pub thickness_mm: f64,
     pub drills: Vec<CixDrillOp>,
     pub grooves: Vec<CixGrooveOp>,
+    pub inner_cutouts: Vec<CixInnerCutoutOp>,
     pub cutouts: Vec<CixCutoutOp>,
     pub ref_geoms: Vec<CixRefGeom>,
     pub warnings: Vec<String>,
@@ -251,6 +266,41 @@ fn is_layer_prefix(layer: &str, prefix: &str) -> bool {
     let l = layer.trim().to_ascii_uppercase();
     let p = prefix.trim().to_ascii_uppercase();
     !p.is_empty() && (l == p || l.starts_with(&format!("{p} ")) || l.starts_with(&format!("{p}_")))
+}
+
+fn entity_matches_nesting_cutout_bbox(part: &NestInputPart, ent: &DxfEntity) -> bool {
+    if part.nesting_cutout_bboxes.is_empty() {
+        return false;
+    }
+    let (ex0, ey0, ex1, ey1) = match ent {
+        DxfEntity::Circle { cx, cy, radius, .. } => {
+            (*cx - *radius, *cy - *radius, *cx + *radius, *cy + *radius)
+        }
+        DxfEntity::ClosedPolyline { vertices, .. } => {
+            let pts = tessellate_dxf_polyline(vertices, 8.0);
+            if pts.is_empty() {
+                return false;
+            }
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for [x, y] in pts {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+            (min_x, min_y, max_x, max_y)
+        }
+        _ => return false,
+    };
+    part.nesting_cutout_bboxes.iter().any(|&[bx0, by0, bx1, by1]| {
+        (ex0 - bx0).abs() <= 2.5
+            && (ey0 - by0).abs() <= 2.5
+            && (ex1 - bx1).abs() <= 2.5
+            && (ey1 - by1).abs() <= 2.5
+    })
 }
 
 /// Bezpieczny identyfikator ASCII dla `PARAM,NAME=ID,VALUE="..."` w bSolid `.CIX`.
@@ -348,8 +398,9 @@ pub fn extract_sheet_cix_ops(
         thickness_mm,
         ..Default::default()
     };
+    let cutout_tool = opts.active_cutout_tool();
 
-    // 1. Otwory wiercone (`B_GEO` dla formatek tylko-pionowych, sama geometria `GEO` dla pozostałych) oraz rowki
+    // 1. Otwory wiercone (`B_GEO` dla formatek tylko-pionowych, sama geometrię `GEO` dla pozostałych) oraz rowki/wycięcia
     for step in &plan.steps {
         let Some(inst) = sheet.placed.get(step.inst_idx) else {
             continue;
@@ -370,13 +421,33 @@ pub fn extract_sheet_cix_ops(
             {
                 if let DxfEntity::Circle { cx, cy, radius, .. } = transformed {
                     let dia = radius * 2.0;
+                    let parsed_dp = parse_depth_from_layer(layer);
+                    let (through, depth_mm) = match parsed_dp {
+                        Some(dp) if dp < thickness_mm - 0.1 => (false, dp),
+                        _ => (true, 0.0),
+                    };
+                    if through && dia > 14.05 {
+                        // Przelotowe otwory > Ø14 mm w nestingu frezujemy frezem rozkrojowym zamiast wiercić puszkowo.
+                        if vertical_only && !transformed.is_dashed() {
+                            let verts = make_circle_dxf_vertices(cx, cy, radius);
+                            let poly = tessellate_dxf_polyline(&verts, 6.0);
+                            if poly.len() >= 3 {
+                                summary.inner_cutouts.push(CixInnerCutoutOp {
+                                    op_id: format!("FI{}_FREZ", fmt_num(dia)),
+                                    part_name: inst.name.clone(),
+                                    layer: layer.to_string(),
+                                    cw_points: ensure_cw_loop(poly),
+                                    tnm: cutout_tool.tnm.clone(),
+                                    dp: cutout_tool.dp,
+                                });
+                            }
+                        } else {
+                            summary.ref_geoms.push(CixRefGeom::Circle { cx, cy, radius });
+                        }
+                        continue;
+                    }
                     if opts.export_drills && vertical_only {
                         if let Some(drill) = find_drill_for_dia(&opts.drills, dia) {
-                            let parsed_dp = parse_depth_from_layer(layer);
-                            let (through, depth_mm) = match parsed_dp {
-                                Some(dp) if dp < thickness_mm - 0.1 => (false, dp),
-                                _ => (true, 0.0),
-                            };
                             summary.drills.push(CixDrillOp {
                                 op_id: format_drill_op_id(dia, depth_mm, through),
                                 part_name: inst.name.clone(),
@@ -406,16 +477,34 @@ pub fn extract_sheet_cix_ops(
                 continue;
             }
 
-            // B) Rowki / frezowania wewnętrzne: zamknięte polilinie na NUTOWANIE* / FREZOWANIE*
+            // B) Rowki / frezowania wewnętrzne: zamknięte polilinie oraz okręgi na NUTOWANIE* / FREZOWANIE*
             if is_layer_prefix(layer, &opts.layer_nutowanie)
                 || is_layer_prefix(layer, &opts.layer_frezowanie)
             {
-                if let DxfEntity::ClosedPolyline { vertices, .. } = transformed {
-                    let poly = tessellate_dxf_polyline(&vertices, 8.0);
-                    if poly.len() >= 3 {
-                        let cw = ensure_cw_loop(poly);
-                        if opts.export_grooves {
-                            let dp = parse_depth_from_layer(layer)
+                let (circle_dia_opt, poly_opt): (Option<f64>, Option<Vec<[f64; 2]>>) =
+                    match &transformed {
+                        DxfEntity::ClosedPolyline { vertices, .. } => {
+                            let p = tessellate_dxf_polyline(vertices, 6.0);
+                            (None, (p.len() >= 3).then_some(p))
+                        }
+                        DxfEntity::Circle { cx, cy, radius, .. } if *radius > 0.05 => {
+                            let verts = make_circle_dxf_vertices(*cx, *cy, *radius);
+                            let p = tessellate_dxf_polyline(&verts, 6.0);
+                            (Some(*radius * 2.0), (p.len() >= 3).then_some(p))
+                        }
+                        _ => (None, None),
+                    };
+
+                if let Some(poly) = poly_opt {
+                    let cw = ensure_cw_loop(poly);
+                    let is_nut = is_layer_prefix(layer, &opts.layer_nutowanie);
+                    let parsed_dp = parse_depth_from_layer(layer);
+                    let is_blind = is_nut
+                        || parsed_dp.is_some_and(|dp| dp < thickness_mm - 0.1)
+                        || transformed.is_dashed();
+                    if is_blind {
+                        if !transformed.is_dashed() && opts.export_grooves {
+                            let dp = parsed_dp
                                 .unwrap_or_else(|| (thickness_mm * 0.5).clamp(4.0, 12.0));
                             summary.grooves.push(CixGrooveOp {
                                 part_name: inst.name.clone(),
@@ -427,6 +516,35 @@ pub fn extract_sheet_cix_ops(
                         } else {
                             summary.ref_geoms.push(CixRefGeom::ClosedPolyline { points: cw });
                         }
+                    } else {
+                        let marked_for_nesting = entity_matches_nesting_cutout_bbox(part, ent);
+                        let cut_in_nesting =
+                            part.route != Some(MachiningRoute::DrillMachine) || marked_for_nesting;
+                        let cutter_fits = circle_dia_opt.is_none_or(|d| d > 12.05);
+                        if cut_in_nesting && cutter_fits {
+                            let op_id = match circle_dia_opt {
+                                Some(d) => format!("FI{}_FREZ", fmt_num(d)),
+                                None => "WYCIECIE".to_string(),
+                            };
+                            summary.inner_cutouts.push(CixInnerCutoutOp {
+                                op_id,
+                                part_name: inst.name.clone(),
+                                layer: layer.to_string(),
+                                cw_points: cw,
+                                tnm: cutout_tool.tnm.clone(),
+                                dp: cutout_tool.dp,
+                            });
+                        } else {
+                            if let Some(d) = circle_dia_opt {
+                                if cut_in_nesting && d <= 12.05 {
+                                    summary.warnings.push(format!(
+                                        "Otwór Ø{:.1} mm na warstwie '{}' jest mniejszy od frezu Ø12 — zapisano jako GEO (formatka '{}')",
+                                        d, layer, inst.name
+                                    ));
+                                }
+                            }
+                            summary.ref_geoms.push(CixRefGeom::ClosedPolyline { points: cw });
+                        }
                     }
                 }
             }
@@ -435,9 +553,9 @@ pub fn extract_sheet_cix_ops(
 
     group_and_order_drills(&mut summary.drills);
     group_and_order_grooves(&mut summary.grooves);
+    order_inner_cutouts(&mut summary.inner_cutouts);
 
     // 2. Rozkrój zewnętrzny (ROUTG CRC=6 CCW) w dokładnej kolejności z planu ILS; ID = sam kod formatki
-    let cutout_tool = opts.active_cutout_tool();
     for (order_idx, step) in plan.steps.iter().enumerate() {
         if step.lead_in.path_pts.len() >= 4 {
             let extracted = code_pattern.extract(&step.name);
@@ -557,6 +675,33 @@ fn group_and_order_grooves(grooves: &mut Vec<CixGrooveOp>) {
     }
 }
 
+fn order_inner_cutouts(cutouts: &mut Vec<CixInnerCutoutOp>) {
+    if cutouts.len() <= 1 {
+        return;
+    }
+    let mut remaining = std::mem::take(cutouts);
+    let mut cur_pos = (0.0_f64, 0.0_f64);
+    while !remaining.is_empty() {
+        let mut best_idx = 0usize;
+        let mut best_d2 = f64::INFINITY;
+        for (i, c) in remaining.iter().enumerate() {
+            let p = c.cw_points.first().copied().unwrap_or([0.0, 0.0]);
+            let dx = p[0] - cur_pos.0;
+            let dy = p[1] - cur_pos.1;
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_idx = i;
+            }
+        }
+        let next = remaining.swap_remove(best_idx);
+        if let Some(p) = next.cw_points.first().copied() {
+            cur_pos = (p[0], p[1]);
+        }
+        cutouts.push(next);
+    }
+}
+
 fn fmt_num(v: f64) -> String {
     if (v - v.round()).abs() < 1e-6 {
         format!("{}", v.round() as i64)
@@ -645,6 +790,7 @@ pub fn render_sheet_cix(
     let mut geo_seq = 1001u32;
     let mut drill_gids: Vec<String> = Vec::with_capacity(summary.drills.len());
     let mut groove_gids: Vec<String> = Vec::with_capacity(summary.grooves.len());
+    let mut inner_cutout_gids: Vec<String> = Vec::with_capacity(summary.inner_cutouts.len());
     let mut cutout_gids: Vec<String> = Vec::with_capacity(summary.cutouts.len());
 
     // 2. Definicje geometrii (GEO) — wszystkie na SIDE=0, CRN="2"
@@ -688,6 +834,19 @@ pub fn render_sheet_cix(
             }
         }
         write_endpath(&mut out);
+    }
+
+    for ic in &summary.inner_cutouts {
+        let gid = format!("G1001.{geo_seq}");
+        geo_seq += 1;
+        write_geo_header(&mut out, &gid);
+        let mut closed = ic.cw_points.clone();
+        if let Some(&first) = closed.first() {
+            closed.push(first);
+        }
+        write_polyline_path(&mut out, &closed);
+        write_endpath(&mut out);
+        inner_cutout_gids.push(gid);
     }
 
     for c in &summary.cutouts {
@@ -755,6 +914,10 @@ pub fn render_sheet_cix(
     }
 
     let cutout_tool = opts.active_cutout_tool();
+    for (ic, gid) in summary.inner_cutouts.iter().zip(inner_cutout_gids.iter()) {
+        write_routg(&mut out, &ic.op_id, gid, 5, true, cutout_tool);
+    }
+
     for (c, gid) in summary.cutouts.iter().zip(cutout_gids.iter()) {
         write_routg(&mut out, &c.part_code, gid, 6, true, cutout_tool);
     }
@@ -978,6 +1141,7 @@ mod tests {
             edges: EdgeBanding::default(),
             banded_outline: Vec::new(),
             route: None,
+            nesting_cutout_bboxes: Vec::new(),
             scene: DxfScene {
                 width_x: w,
                 height_y: h,
@@ -1232,5 +1396,120 @@ mod tests {
         // Pierwsze 3 wiercenia muszą być tym samym narzędziem (Ø5 -> WNP-5X30), a kolejne 3 drugim (Ø35 -> PUSZKI_35)
         assert!(summary.drills[..3].iter().all(|d| d.op_id == "FI5_PRZELOT"));
         assert!(summary.drills[3..].iter().all(|d| d.op_id == "FI35_G14"));
+    }
+
+    #[test]
+    fn cix_writer_routes_through_holes_over_14mm_and_informative_cutouts_as_inner_routg() {
+        // 1) Część NestingDrill: przelotowy Ø35 na FREZOWANIE (albo WIERCENIE) -> ROUTG FI35_FREZ, a nie B_GEO PUSZKI_35;
+        //    ślepy Ø35 GW14 nadal idzie jako B_GEO FI35_G14.
+        let mut p_nest = make_rect_part(
+            1,
+            "S1_01_Panel",
+            500.0,
+            300.0,
+            vec![
+                DxfEntity::Circle {
+                    layer: "FREZOWANIE".to_string(),
+                    color_aci: Some(2),
+                    linetype: None,
+                    cx: 150.0,
+                    cy: 150.0,
+                    radius: 17.5, // Ø35 przelotowy
+                },
+                DxfEntity::Circle {
+                    layer: "WIERCENIE".to_string(),
+                    color_aci: Some(4),
+                    linetype: None,
+                    cx: 250.0,
+                    cy: 150.0,
+                    radius: 10.0, // Ø20 przelotowy > 14 mm na WIERCENIE
+                },
+                DxfEntity::Circle {
+                    layer: "WIERCENIE GW14".to_string(),
+                    color_aci: Some(4),
+                    linetype: None,
+                    cx: 350.0,
+                    cy: 150.0,
+                    radius: 17.5, // Ø35 ślepy
+                },
+            ],
+        );
+        p_nest.route = Some(MachiningRoute::NestingDrill);
+
+        // 2) Część DrillMachine (jedzie na Wiertarkę): ma dwa wycięcia Ø60 na FREZOWANIE —
+        //    jedno oznaczone jako „Wytnij w Nestingu” (nesting_cutout_bboxes), drugie zwykłe (zostaje GEO).
+        let mut p_drill = make_rect_part(
+            2,
+            "S1_02_Bok",
+            400.0,
+            300.0,
+            vec![
+                DxfEntity::Circle {
+                    layer: "FREZOWANIE".to_string(),
+                    color_aci: Some(2),
+                    linetype: None,
+                    cx: 100.0,
+                    cy: 150.0,
+                    radius: 30.0, // Ø60 oznaczony informative_only -> wycina Nesting
+                },
+                DxfEntity::Circle {
+                    layer: "FREZOWANIE".to_string(),
+                    color_aci: Some(2),
+                    linetype: None,
+                    cx: 280.0,
+                    cy: 150.0,
+                    radius: 30.0, // Ø60 dla Wiertarki -> sama GEO
+                },
+            ],
+        );
+        p_drill.route = Some(MachiningRoute::DrillMachine);
+        p_drill.nesting_cutout_bboxes = vec![[70.0, 120.0, 130.0, 180.0]];
+
+        let inputs = vec![p_nest, p_drill];
+        let sheet = NestedSheet {
+            sheet_index: 0,
+            material_group: "18mm".to_string(),
+            sheet_length: 1200.0,
+            sheet_width: 500.0,
+            trim_mm: 10.0,
+            placed: vec![
+                place_rect(1, "S1_01_Panel", 20.0, 20.0, 500.0, 300.0),
+                place_rect(2, "S1_02_Bok", 540.0, 20.0, 400.0, 300.0),
+            ],
+            used_area_mm2: 0.0,
+            utilization_pct: 0.0,
+            waste_m2: 0.0,
+            paired_instances: 0,
+            frame_nested_instances: 0,
+            mirrored_instances: 0,
+            stock_sheet_id: None,
+            stock_sheet_name: None,
+            sheet_contour: None,
+            remnants: Vec::new(),
+        };
+
+        let app_cfg = AppConfig::default();
+        let planner_cfg = CixPlannerConfig::from_app_config(&app_cfg);
+        let plan = plan_sheet_cix_cut(&sheet, &inputs, &planner_cfg, &SheetCutOverrides::default());
+        let mut opts = CixExportOptions::from_app_config(&app_cfg);
+        opts.export_drills = true;
+        let (cix, summary) = render_sheet_cix(&sheet, &inputs, &plan, &opts);
+
+        assert_eq!(summary.drills.len(), 1);
+        assert_eq!(summary.drills[0].op_id, "FI35_G14");
+        assert_eq!(summary.inner_cutouts.len(), 3); // FI35_FREZ, FI20_FREZ, FI60_FREZ
+        assert!(summary.inner_cutouts.iter().all(|ic| polygon_signed_area(&ic.cw_points) < 0.0));
+        assert_eq!(summary.ref_geoms.len(), 1); // Drugi Ø60 na DrillMachine został jako GEO
+
+        let pos_inner = cix.find("PARAM,NAME=ID,VALUE=\"FI35_FREZ\"").unwrap();
+        let pos_outer = cix
+            .find(&format!(
+                "PARAM,NAME=ID,VALUE=\"{}\"",
+                summary.cutouts[0].part_code
+            ))
+            .unwrap();
+        assert!(pos_inner < pos_outer, "Wycięcia wewnętrzne muszą iść przed rozkrojem zewnętrznym");
+        assert!(cix.contains("PARAM,NAME=ID,VALUE=\"FI20_FREZ\""));
+        assert!(cix.contains("PARAM,NAME=ID,VALUE=\"FI60_FREZ\""));
     }
 }

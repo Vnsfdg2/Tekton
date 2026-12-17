@@ -1584,6 +1584,7 @@ mod tests {
             edges: crate::model::EdgeBanding::default(),
             banded_outline: Vec::new(),
             route: None,
+            nesting_cutout_bboxes: Vec::new(),
             scene: DxfScene {
                 width_x: l,
                 height_y: w,
@@ -1771,6 +1772,7 @@ mod tests {
             edges: crate::model::EdgeBanding::default(),
             banded_outline: Vec::new(),
             route: None,
+            nesting_cutout_bboxes: Vec::new(),
         }
     }
 

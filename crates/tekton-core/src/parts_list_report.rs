@@ -17,7 +17,9 @@ use std::path::Path;
 
 use crate::code_pattern::{detect_batch_code_pattern, normalize_equivalent_code};
 use crate::csv_edges::CsvTableDocument;
-use crate::edge_code::{PartEdgeTemplate, default_part_edge_templates, format_edge_code};
+use crate::edge_code::{
+    PartEdgeTemplate, compute_panel_banded_mm, default_part_edge_templates, format_edge_code,
+};
 use crate::model::MachiningRoute;
 use crate::nesting::{NestInputPart, NestedPartInstance, NestedSheet};
 
@@ -65,8 +67,36 @@ struct AggregatedPart {
     thickness: f64,
     material: String,
     edge_label: String,
+    edge_mb_one: f64,
     route: Option<MachiningRoute>,
     qty: usize,
+}
+
+fn estimate_edge_mb_from_label(edge_label: &str, lpx: f64, lpy: f64) -> f64 {
+    let up = edge_label.trim().to_ascii_uppercase();
+    if up.is_empty() || up == "BRAK" || up == "—" || up == "-" {
+        return 0.0;
+    }
+    let long_mm = lpx.max(lpy);
+    let short_mm = lpx.min(lpy);
+    let mut total_mm = 0.0;
+    let mut num_buf = String::new();
+    for ch in up.chars() {
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+        } else {
+            let cnt: usize = num_buf.parse().unwrap_or(0);
+            num_buf.clear();
+            if cnt > 0 {
+                match ch {
+                    'D' | 'L' => total_mm += cnt as f64 * long_mm,
+                    'K' | 'S' => total_mm += cnt as f64 * short_mm,
+                    _ => {}
+                }
+            }
+        }
+    }
+    total_mm / 1000.0
 }
 
 /// Generuje kompletny, samowystarczalny plik HTML (`spis_formatek.html`) dla ułożonych arkuszy.
@@ -153,6 +183,22 @@ pub fn render_parts_list_html_report(
                 &edge_templates,
             );
 
+            let edge_mb_one = if let Some(p) = part {
+                let (long_mm, short_mm, slant_mm, active_cnt) = compute_panel_banded_mm(
+                    lpx,
+                    lpy,
+                    &p.banded_outline,
+                    &p.edges,
+                );
+                if active_cnt > 0 {
+                    (long_mm + short_mm + slant_mm) / 1000.0
+                } else {
+                    estimate_edge_mb_from_label(&edge_label, lpx, lpy)
+                }
+            } else {
+                estimate_edge_mb_from_label(&edge_label, lpx, lpy)
+            };
+
             let key = format!(
                 "{}|{}|{}|{:.1}|{:.1}|{}",
                 (thickness * 10.0).round() as i64,
@@ -177,6 +223,7 @@ pub fn render_parts_list_html_report(
                         thickness,
                         material,
                         edge_label,
+                        edge_mb_one,
                         route: part.and_then(|p| p.route),
                         qty: 1,
                     },
@@ -629,6 +676,15 @@ pub fn render_parts_list_html_report(
             .iter()
             .map(|it| (it.lpx * it.lpy * it.qty as f64) / 1_000_000.0)
             .sum();
+        let group_edge_mb: f64 = items
+            .iter()
+            .map(|it| it.edge_mb_one * it.qty as f64)
+            .sum();
+        let edge_banner_part = if group_edge_mb > 0.001 {
+            format!(" · {group_edge_mb:.2} mb obrz.")
+        } else {
+            String::new()
+        };
 
         let mat_html = if material.is_empty() {
             String::new()
@@ -658,7 +714,7 @@ pub fn render_parts_list_html_report(
             <th colspan="7">
               <div class="banner-flex">
                 <div><span class="thk-label">{thk_str} mm</span>{mat_html}</div>
-                <div class="mono" style="font-size: 8.5pt; font-weight: 600;">{} poz. · {group_qty} szt. · {group_area:.2} m²</div>
+                <div class="mono" style="font-size: 8.5pt; font-weight: 600;">{} poz. · {group_qty} szt. · {group_area:.2} m²{edge_banner_part}</div>
               </div>
             </th>
           </tr>
@@ -1079,6 +1135,7 @@ mod tests {
                 edges: EdgeBanding::default(),
                 banded_outline: vec![],
                 route: None,
+                nesting_cutout_bboxes: Vec::new(),
                 scene: DxfScene {
                     width_x: 784.0,
                     height_y: 482.0,
@@ -1113,6 +1170,7 @@ mod tests {
                 edges: EdgeBanding::default(),
                 banded_outline: vec![],
                 route: None,
+                nesting_cutout_bboxes: Vec::new(),
                 scene: DxfScene {
                     width_x: 716.0,
                     height_y: 447.0,

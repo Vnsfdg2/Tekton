@@ -1455,6 +1455,36 @@ impl NormalizedStepSolid {
             },
         }
     }
+
+    /// Zwraca wszystkie znormalizowane normalne 2D (XY) ścian skośnych z bryły STEP 3D.
+    pub fn beveled_2d_normals(&self) -> Vec<[f64; 2]> {
+        let t = self.thickness.max(1.0);
+        let mut out = Vec::new();
+        for pl in &self.planes {
+            let nz_abs = pl.outward_normal.z.abs();
+            if nz_abs <= 0.02 || nz_abs >= 0.98 {
+                continue;
+            }
+            let angle_deg = nz_abs.acos().to_degrees();
+            if angle_deg >= 89.2 || angle_deg <= 5.0 {
+                continue;
+            }
+            let (mut z_lo, mut z_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for v in &pl.vertices {
+                z_lo = z_lo.min(v.z);
+                z_hi = z_hi.max(v.z);
+            }
+            let spans_thk = pl.vertices.is_empty() || (z_hi - z_lo) >= t * 0.45;
+            if !spans_thk {
+                continue;
+            }
+            let n2 = pl.outward_normal.x.hypot(pl.outward_normal.y);
+            if n2 > 0.15 {
+                out.push([pl.outward_normal.x / n2, pl.outward_normal.y / n2]);
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]

@@ -2449,10 +2449,32 @@ impl eframe::App for NanxingStudioApp {
             ui_kit::push_toast(ctx, ToastKind::Success, rt_msg);
         }
 
-        if self.mill_dlg.is_open() {
+        if self.mill_dlg.is_open() && self.stage != AppStage::PartsCsv {
             let mut mill_act = MillEditorAction::None;
             if let Some(panel) = self.panels.get_mut(self.selected_idx) {
                 mill_act = self.mill_dlg.draw(ctx, &mut panel.program, &self.cfg);
+                if matches!(mill_act, MillEditorAction::Saved) {
+                    for (dst, src) in panel
+                        .dxf_program
+                        .operations
+                        .iter_mut()
+                        .zip(panel.program.operations.iter())
+                    {
+                        if let (
+                            Operation::MillPocket {
+                                informative_only: d_inf,
+                                ..
+                            },
+                            Operation::MillPocket {
+                                informative_only: s_inf,
+                                ..
+                            },
+                        ) = (dst, src)
+                        {
+                            *d_inf = *s_inf;
+                        }
+                    }
+                }
             }
             match mill_act {
                 MillEditorAction::Saved => {
@@ -7071,7 +7093,15 @@ impl NanxingStudioApp {
                             }) = panel.program.operations.get_mut(real_i)
                             {
                                 *informative_only = !*informative_only;
-                                status_txt = Some(if *informative_only {
+                                let new_inf = *informative_only;
+                                if let Some(Operation::MillPocket {
+                                    informative_only: dxf_inf,
+                                    ..
+                                }) = panel.dxf_program.operations.get_mut(real_i)
+                                {
+                                    *dxf_inf = new_inf;
+                                }
+                                status_txt = Some(if new_inf {
                                     format!(
                                         "{}: wycięcie oznaczone jako informacyjne (wycięte w nestingu, bez Type=\"3\")",
                                         panel.program.name
@@ -7556,6 +7586,7 @@ impl NanxingStudioApp {
                             p.csv_enrichment.edge_code = Some(new_code);
                         };
                         let msg = if let Some(p) = self.panels.get_mut(self.selected_idx) {
+                            let route_before = p.effective_route();
                             let pname = p.program.name.clone();
                             let side_lbl = if face != 0 {
                                 format!("F{face}")
@@ -7567,7 +7598,7 @@ impl NanxingStudioApp {
                                 (seg_idx.is_some() && b.seg_idx == seg_idx)
                                     || (face != 0 && b.face == face)
                             });
-                            if angle_deg.abs() < 0.05 {
+                            let base_msg = if angle_deg.abs() < 0.05 {
                                 // Ustawienie 0° usuwa skos ze wskazanego boku (i przywraca obrzeże, jeśli wcześniej było)
                                 if let Some(pos) = existing_pos {
                                     let removed = p.edge_bevels.remove(pos);
@@ -7619,7 +7650,19 @@ impl NanxingStudioApp {
                                 Some(format!(
                                     "Dodano skos {angle_deg:.1}° {dir_lbl} na bok {side_lbl} ({pname})"
                                 ))
-                            }
+                            };
+                            let route_after = p.effective_route();
+                            base_msg.map(|m| {
+                                if route_before != route_after
+                                    && route_after == MachiningRoute::DrillMachine
+                                {
+                                    format!("{m} · 2 zacięcia po przeciwnych stronach → trasa Wiertarka")
+                                } else if route_before != route_after {
+                                    format!("{m} · trasa → {}", route_after.full_label())
+                                } else {
+                                    m
+                                }
+                            })
                         } else {
                             None
                         };

@@ -725,6 +725,24 @@ pub fn draw_cix_left_panel(
                             );
                         }
 
+                        if !ops.inner_cutouts.is_empty() {
+                            draw_ops_section_hdr(
+                                ui,
+                                Icon::Edit,
+                                &format!(
+                                    "Wycięcia wewnętrzne ROUTG CRC=5 CW ({})",
+                                    ops.inner_cutouts.len()
+                                ),
+                            );
+                            for ic in &ops.inner_cutouts {
+                                draw_ops_row(
+                                    ui,
+                                    &format!("[{}]  {}  DP {}", ic.op_id, ic.tnm, ic.dp),
+                                    &format!("{}  [{}]", ic.part_name, ic.layer),
+                                );
+                            }
+                        }
+
                         draw_ops_section_hdr(
                             ui,
                             Icon::CutOrder,

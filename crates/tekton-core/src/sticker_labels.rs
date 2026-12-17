@@ -2807,6 +2807,7 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
                 },
                 banded_outline: vec![],
                 route: None,
+                nesting_cutout_bboxes: Vec::new(),
                 scene: DxfScene {
                     width_x: 800.0,
                     height_y: 400.0,
@@ -2861,6 +2862,7 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
                 edges: EdgeBanding::default(),
                 banded_outline: vec![],
                 route: None,
+                nesting_cutout_bboxes: Vec::new(),
                 scene: DxfScene {
                     width_x: 600.0,
                     height_y: 300.0,
@@ -3071,6 +3073,7 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
             edges: EdgeBanding::default(),
             banded_outline: tri,
             route: None,
+            nesting_cutout_bboxes: Vec::new(),
             scene: DxfScene {
                 width_x: 300.0,
                 height_y: 200.0,
@@ -3127,6 +3130,7 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
             edges: EdgeBanding::default(),
             banded_outline: vec![],
             route: None,
+            nesting_cutout_bboxes: Vec::new(),
             scene: DxfScene {
                 width_x: 300.0,
                 height_y: 200.0,
@@ -3253,6 +3257,7 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
                 },
                 banded_outline: vec![],
                 route: None,
+                nesting_cutout_bboxes: Vec::new(),
                 scene: DxfScene {
                     width_x: 700.0,
                     height_y: 400.0,
@@ -3292,6 +3297,7 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
                 },
                 banded_outline: vec![],
                 route: None,
+                nesting_cutout_bboxes: Vec::new(),
                 scene: DxfScene {
                     width_x: 500.0,
                     height_y: 300.0,

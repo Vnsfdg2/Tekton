@@ -531,7 +531,7 @@ pub fn format_depth_suffix(depth: f64) -> String {
 /// Konwertuje współrzędne `(x, y)` z układu `PanelProgram` na prawoskrętny układ kartezjański 2D DXF
 /// z `(0,0)` w lewym dolnym narożniku (`det = (-1)*(-1) = +1`, zachowuje orientację i znak `bulge`).
 #[inline]
-fn to_dxf_xy(panel: &PanelProgram, x: f64, y: f64) -> (f64, f64) {
+pub fn to_dxf_xy(panel: &PanelProgram, x: f64, y: f64) -> (f64, f64) {
     (panel.length - x, panel.width - y)
 }
 
@@ -651,7 +651,10 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
                 if *diameter <= 0.1 {
                     continue;
                 }
-                let is_drill = *diameter <= (opts.drill_max_dia_mm + 0.05);
+                // Przelotowe otwory większe niż Ø14 mm (> Ø12 frez + 2 mm luzu) trafiają na warstwę FREZOWANIE,
+                // aby w nestingu nie były wiercone puszkowo na wylot (ryzyko wyszczerbienia spodu).
+                let is_drill = *diameter <= (opts.drill_max_dia_mm + 0.05)
+                    && !(*is_through && *diameter > 14.05);
                 if is_drill && !opts.draw_drills {
                     continue;
                 }
@@ -1883,5 +1886,41 @@ mod tests {
         ];
         let poly = tessellate_dxf_polyline(&verts, 10.0);
         assert!(poly.iter().any(|q| (q[0] - 10.0).abs() < 0.05 && q[1].abs() < 0.05));
+    }
+
+    #[test]
+    fn through_holes_over_14mm_route_to_milling_layer_while_blind_stay_drill() {
+        let mut panel = sample_panel();
+        panel.operations.push(Operation::VerticalDrill {
+            face: 5,
+            x: 200.0,
+            y: 200.0,
+            diameter: 35.0,
+            depth: 18.0,
+            is_through: true,
+        });
+        panel.operations.push(Operation::VerticalDrill {
+            face: 5,
+            x: 350.0,
+            y: 200.0,
+            diameter: 35.0,
+            depth: 14.0,
+            is_through: false,
+        });
+        let opts = DxfExportOptions::default();
+        let scene = build_dxf_scene(&panel, &opts);
+
+        // Przelotowy Ø35 (x_dxf = 600 - 200 = 400) trafia na warstwę FREZOWANIE
+        assert!(scene.entities.iter().any(|e| matches!(
+            e,
+            DxfEntity::Circle { layer, cx, radius, .. }
+            if layer == "FREZOWANIE" && (*cx - 400.0).abs() < 0.1 && (*radius - 17.5).abs() < 0.05
+        )));
+        // Ślepy Ø35 GW14 (x_dxf = 600 - 350 = 250) zostaje na Wiercenie GW14
+        assert!(scene.entities.iter().any(|e| matches!(
+            e,
+            DxfEntity::Circle { layer, cx, radius, .. }
+            if layer == "Wiercenie GW14" && (*cx - 250.0).abs() < 0.1 && (*radius - 17.5).abs() < 0.05
+        )));
     }
 }

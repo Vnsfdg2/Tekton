@@ -277,6 +277,9 @@ pub struct NestInputPart {
     pub banded_outline: Vec<Point2>,
     /// Trasa technologiczna ze STEP (`Some(...)` z `LoadedStepPanel::effective_route()`, `None` dla surowych plików DXF).
     pub route: Option<MachiningRoute>,
+    /// Prostokąty graniczne (`[min_x, min_y, max_x, max_y]` w układzie DXF formatki) dla wycięć oznaczonych jako „Wytnij w Nestingu” (`informative_only`).
+    #[serde(default)]
+    pub nesting_cutout_bboxes: Vec<[f64; 4]>,
     pub scene: DxfScene,
 }
 
@@ -416,6 +419,56 @@ impl NestInputPart {
                 &crate::model::ConvertOptions::default(),
             );
         }
+        for (dst, src) in panel_copy
+            .operations
+            .iter_mut()
+            .zip(loaded.program.operations.iter())
+        {
+            if let (
+                Operation::MillPocket {
+                    informative_only: dst_inf,
+                    ..
+                },
+                Operation::MillPocket {
+                    informative_only: src_inf,
+                    ..
+                },
+            ) = (dst, src)
+            {
+                *dst_inf = *src_inf;
+            }
+        }
+        let mut nesting_cutout_bboxes: Vec<[f64; 4]> = Vec::new();
+        for op in &panel_copy.operations {
+            if let Operation::MillPocket {
+                informative_only: true,
+                circle,
+                contour,
+                ..
+            } = op
+            {
+                if let Some((cx_pp, cy_pp, dia)) = *circle {
+                    let (cx, cy) = crate::dxf_writer::to_dxf_xy(&panel_copy, cx_pp, cy_pp);
+                    let r = dia * 0.5;
+                    nesting_cutout_bboxes.push([cx - r, cy - r, cx + r, cy + r]);
+                } else if !contour.is_empty() {
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    for pt in contour {
+                        let (dx, dy) = crate::dxf_writer::to_dxf_xy(&panel_copy, pt.x, pt.y);
+                        min_x = min_x.min(dx);
+                        min_y = min_y.min(dy);
+                        max_x = max_x.max(dx);
+                        max_y = max_y.max(dy);
+                    }
+                    if min_x.is_finite() {
+                        nesting_cutout_bboxes.push([min_x, min_y, max_x, max_y]);
+                    }
+                }
+            }
+        }
         let has_acrylic_face =
             loaded.surface_face != crate::step_csv_pairing::SurfaceFace::None;
         let mut arrow_opts = dxf_opts.clone();
@@ -552,6 +605,7 @@ impl NestInputPart {
             edges: panel_copy.edges,
             banded_outline: banded_outline_dxf,
             route: Some(loaded.effective_route()),
+            nesting_cutout_bboxes,
             scene,
         }
     }
@@ -644,6 +698,7 @@ impl NestInputPart {
             edges: EdgeBanding::default(),
             banded_outline: Vec::new(),
             route: Some(MachiningRoute::CutOnly),
+            nesting_cutout_bboxes: Vec::new(),
             scene,
         }
     }
@@ -706,6 +761,7 @@ impl NestInputPart {
             edges: EdgeBanding::default(),
             banded_outline: Vec::new(),
             route: None,
+            nesting_cutout_bboxes: Vec::new(),
             scene: imp.scene,
         })
     }
@@ -793,6 +849,7 @@ impl NestInputPart {
             edges,
             banded_outline: Vec::new(),
             route: Some(MachiningRoute::CutOnly),
+            nesting_cutout_bboxes: Vec::new(),
             scene,
         }
     }

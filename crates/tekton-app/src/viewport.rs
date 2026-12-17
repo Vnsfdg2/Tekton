@@ -2253,7 +2253,7 @@ pub fn draw_cad_viewport(
                 Stroke::new(1.1_f32, Color32::WHITE),
                 StrokeKind::Outside,
             );
-            let sel_lbl = if editable_mill && !is_second_pass {
+            let sel_lbl = if editable_mill && !is_second_pass && !is_parts_csv_stage {
                 format!(
                     "N{:03} · {}  [kliknij ponownie: ścieżka]",
                     (idx + 1) * 10,
@@ -2321,6 +2321,7 @@ pub fn draw_cad_viewport(
             let already_selected = *selection == Some(Selection::Op(op_idx));
             if already_selected
                 && !is_second_pass
+                && !is_parts_csv_stage
                 && panel.operations.get(op_idx).is_some_and(|op| {
                     is_editable_milling_op(op, cfg.saw_blade_thickness, cfg.max_saw_groove_width)
                 })
@@ -2745,6 +2746,7 @@ pub fn draw_cad_viewport(
     if response.hovered() && !pointer_on_ctrl {
         let can_edit_hov = vp.hovered_op.is_some_and(|oi| {
             !is_second_pass
+                && !is_parts_csv_stage
                 && panel.operations.get(oi).is_some_and(|op| {
                     is_editable_milling_op(op, cfg.saw_blade_thickness, cfg.max_saw_groove_width)
                 })
@@ -2772,6 +2774,7 @@ pub fn draw_cad_viewport(
 
     let editable_ctx_op = vp.ctx_menu_op.filter(|&oi| {
         !is_second_pass
+            && !is_parts_csv_stage
             && panel.operations.get(oi).is_some_and(|op| {
                 is_editable_milling_op(op, cfg.saw_blade_thickness, cfg.max_saw_groove_width)
             })
@@ -2790,9 +2793,9 @@ pub fn draw_cad_viewport(
     show_context_menu(&ctx_clone, "cad_vp_ppm", &mut menu_pos, |m| {
         if let Some((inf_op, is_inf)) = info_ctx_op {
             let lbl = if is_inf {
-                "Przywróć frezowanie otworu (Type=\"3\")"
+                "Przywróć frezowanie na Wiertarce (Type=\"3\")"
             } else {
-                "Zamień na otwór informacyjny (wycięty w nestingu)"
+                "Wytnij w Nestingu (pomiń frez na Wiertarce)"
             };
             if m.item(Some(Icon::Eye), lbl, "", true) {
                 action = ViewportAction::ToggleInformativeCutout(inf_op);
