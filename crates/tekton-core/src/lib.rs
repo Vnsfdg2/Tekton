@@ -665,6 +665,7 @@ mod tests {
             edges: EdgeBanding::default(),
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
 
         let passes = build_scx_passes(&panel, &ConvertOptions::default());
@@ -842,6 +843,8 @@ mod tests {
                 diameter: 8.0,
                 depth: 12.0,
                 is_through: false,
+                target: Default::default(),
+                mill_as_pocket: false,
             }],
             edges: EdgeBanding {
                 face1_bottom: 0.0,
@@ -851,6 +854,7 @@ mod tests {
             },
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
 
         apply_panel_transform(&mut p, None, PanelTransform::FlipUpsideDown, &opts);
@@ -896,6 +900,7 @@ mod tests {
             edges: EdgeBanding::default(),
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
         auto_orient_in_z(&mut narrow, &opts);
         assert!((narrow.length - 500.0).abs() < 1e-4);
@@ -924,6 +929,7 @@ mod tests {
             edges: EdgeBanding::default(),
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
         auto_orient_in_z(&mut l_panel, &opts);
         // Po obrocie pełna krawędź 600 mm leży na Y=0 (od X=0 do X=600) i prawa krawędź 600 mm leży na X=0!
@@ -991,6 +997,7 @@ mod tests {
                     is_rabbet: true,
                     prefer_saw: false,
                     mill_config: Default::default(),
+                    target: Default::default(),
                 },
                 Operation::Groove {
                     face: 5,
@@ -1006,11 +1013,13 @@ mod tests {
                     is_rabbet: false,
                     prefer_saw: true,
                     mill_config: Default::default(),
+                    target: Default::default(),
                 },
             ],
             edges: EdgeBanding::default(),
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
         recompute_panel_warnings(&mut p, &ConvertOptions::default());
         assert!(p.warnings.iter().any(|w| w.contains("węższa niż tarcza")));
@@ -1164,6 +1173,8 @@ mod tests {
                     diameter: 35.0,
                     depth: 13.0,
                     is_through: false,
+                    target: Default::default(),
+                    mill_as_pocket: false,
                 },
                 Operation::VerticalDrill {
                     face: 5,
@@ -1172,11 +1183,14 @@ mod tests {
                     diameter: 35.0,
                     depth: 13.0,
                     is_through: false,
+                    target: Default::default(),
+                    mill_as_pocket: false,
                 },
             ],
             edges: EdgeBanding::default(),
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
 
         let mut loaded = super::LoadedStepPanel {
@@ -1232,6 +1246,7 @@ mod tests {
             is_rabbet: false,
             prefer_saw: true,
             mill_config: Default::default(),
+            target: Default::default(),
         });
         assert!(ensure_saw_grooves_on_top(&mut groove_panel, None, &opts));
         assert!(groove_panel.operations.iter().any(|o| matches!(
@@ -1274,6 +1289,7 @@ mod tests {
             is_rabbet: true,
             prefer_saw: false,
             mill_config: MillPathConfig::with_lead(8.0),
+            target: Default::default(),
         };
 
         let pocket_op = Operation::MillPocket {
@@ -1289,6 +1305,7 @@ mod tests {
             ],
             mill_config: MillPathConfig::with_lead(8.0),
             informative_only: false,
+            target: Default::default(),
         };
 
         let panel = PanelProgram {
@@ -1309,6 +1326,7 @@ mod tests {
             },
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
 
         // 1. Wręg 6 mm frezem Ø12 -> 1 otwarta linia (Pocket=0, Closed=0), środek freza na Y = 6 - 6 = 0.0 mm (krawędź freza idealnie na progu wręgu Y=6!)
@@ -1389,10 +1407,12 @@ mod tests {
                 is_rabbet: true,
                 prefer_saw: true,
                 mill_config: MillPathConfig::default(),
+                target: Default::default(),
             }],
             edges: EdgeBanding::default(),
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
 
         let opts = ConvertOptions::default();
@@ -1562,6 +1582,7 @@ mod tests {
             },
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
 
         // 1. Pusta formatka -> CutOnly (brak plakietki Wiertarka, brak SCX)
@@ -1577,6 +1598,8 @@ mod tests {
             diameter: 5.0,
             depth: 12.0,
             is_through: false,
+            target: Default::default(),
+            mill_as_pocket: false,
         }]);
         assert_eq!(classify_panel_route(&vdrill), MachiningRoute::NestingDrill);
         assert_eq!(
@@ -1599,6 +1622,7 @@ mod tests {
             is_rabbet: false,
             prefer_saw: true,
             mill_config: MillPathConfig::default(),
+            target: Default::default(),
         }]);
         assert_eq!(classify_panel_route(&groove), MachiningRoute::DrillMachine);
 
@@ -1611,6 +1635,8 @@ mod tests {
                 diameter: 5.0,
                 depth: 12.0,
                 is_through: false,
+                target: Default::default(),
+                mill_as_pocket: false,
             },
             Operation::VerticalDrill {
                 face: 6,
@@ -1619,6 +1645,8 @@ mod tests {
                 diameter: 5.0,
                 depth: 12.0,
                 is_through: false,
+                target: Default::default(),
+                mill_as_pocket: false,
             },
         ]);
         assert_eq!(
@@ -1720,10 +1748,13 @@ mod tests {
                 diameter: 5.0,
                 depth: 13.0,
                 is_through: false,
+                target: Default::default(),
+                mill_as_pocket: false,
             }],
             edges: crate::model::EdgeBanding::default(),
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
 
         let make_loaded = |prog: PanelProgram, bevels: Vec<EdgeBevel>, solid: Option<NormalizedStepSolid>| super::LoadedStepPanel {

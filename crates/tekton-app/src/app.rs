@@ -3,7 +3,9 @@
 use crate::cix_ui::NestSubView;
 use crate::csv_viewer::{CsvViewerAction, CsvViewerModal};
 use crate::layers::{self, LayerDock, LayerState};
-use crate::pairing_modal::{PairingModalAction, PairingModalState, draw_pairing_modal};
+use crate::pairing_modal::{
+    PairingCsvEntry, PairingModalAction, PairingModalState, draw_pairing_modal,
+};
 use crate::mill_dialog::{MillEditorAction, MillEditorState};
 use crate::mode_switcher::{ModeViewSwitcher, SwitcherConfig};
 use crate::nesting_ui::{
@@ -18,8 +20,8 @@ use crate::ui_kit::{
 };
 use crate::updater::{UpdateChecker, UpdateStatus};
 use crate::viewport::{
-    PartsCsvOverlay, Selection, ViewMode, ViewportAction, ViewportState, draw_cad_viewport,
-    draw_dxf_viewport, dxf_preview_layer_rgb,
+    OpAssignMode, PartsCsvOverlay, Selection, ViewMode, ViewportAction, ViewportState,
+    draw_cad_viewport, draw_dxf_viewport, dxf_preview_layer_rgb,
 };
 use egui::{Color32, CornerRadius, Frame, Key, Margin, RichText, ScrollArea, Stroke, Vec2};
 use tekton_core::config::AppConfig;
@@ -31,7 +33,7 @@ use tekton_core::mill_planner::{
     is_editable_milling_op, plan_operation_passes, tessellate_open_chain,
 };
 use tekton_core::model::{
-    GrainDirection, MachiningRoute, Operation, PanelProgram, groove_can_use_saw_width,
+    GrainDirection, MachiningRoute, OpTarget, Operation, PanelProgram, groove_can_use_saw_width,
     groove_saw_passes, groove_uses_saw_blade, rabbet_saw_pass_offsets_from_edge, tessellate_loop,
 };
 use tekton_core::project_io::{
@@ -285,6 +287,50 @@ impl NanxingStudioApp {
         self.status_msg = msg.into();
         self.status_msg_at = Some(std::time::Instant::now());
         self.status_highlight = true;
+    }
+
+    /// Zwraca komunikat ostrzegawczy, jeśli wyeksportowywane formatki zawierają dezaktywowane operacje.
+    fn disabled_ops_export_warning(&self, only_selected: bool) -> Option<String> {
+        let mut parts_cnt = 0usize;
+        let mut ops_cnt = 0usize;
+        if only_selected {
+            if let Some(p) = self.panels.get(self.selected_idx) {
+                let c = p.program.disabled_ops_count();
+                if c > 0 {
+                    parts_cnt = 1;
+                    ops_cnt = c;
+                }
+            }
+        } else {
+            for p in &self.panels {
+                let c = p.program.disabled_ops_count();
+                if c > 0 {
+                    parts_cnt += 1;
+                    ops_cnt += c;
+                }
+            }
+        }
+        if ops_cnt > 0 {
+            Some(format!(
+                "UWAGA: istnieją dezaktywowane operacje ({ops_cnt} szt. na {parts_cnt} formatkach) — bez obróbki (w DXF/CIX tylko linie GEO na warstwie DEZAKTYWOWANE)"
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn set_export_status(&mut self, base_msg: String, only_selected: bool) {
+        if let Some(warn) = self.disabled_ops_export_warning(only_selected) {
+            self.set_status(format!("{base_msg}  ·  {warn}"));
+        } else {
+            self.set_status(base_msg);
+        }
+    }
+
+    fn push_disabled_ops_toast(&self, ctx: &egui::Context, only_selected: bool) {
+        if let Some(warn) = self.disabled_ops_export_warning(only_selected) {
+            ui_kit::push_toast(ctx, ToastKind::Warning, warn);
+        }
     }
 
     fn build_tek_project(&self) -> TekProjectFile {
@@ -1564,8 +1610,33 @@ impl NanxingStudioApp {
         }
     }
 
+    fn match_panel_in_loaded_csvs(
+        &self,
+        loaded: &LoadedStepPanel,
+    ) -> Option<(Option<usize>, tekton_core::csv_edges::CsvPartMatchInfo)> {
+        for (gi, g) in self.loaded_csv_groups.iter().enumerate() {
+            if let Some(m) = match_panel_to_csv_doc(
+                &g.doc,
+                &loaded.file_stem,
+                &loaded.dxf_program,
+                &loaded.program.edges,
+            ) {
+                return Some((Some(gi), m));
+            }
+        }
+        self.csv_viewer.document().and_then(|doc| {
+            match_panel_to_csv_doc(
+                doc,
+                &loaded.file_stem,
+                &loaded.dxf_program,
+                &loaded.program.edges,
+            )
+            .map(|m| (None, m))
+        })
+    }
+
     fn open_csv_table_for_selected(&mut self) {
-        if self.csv_viewer.document().is_none() {
+        if self.csv_viewer.document().is_none() && self.loaded_csv_groups.is_empty() {
             if let Some(path) = self.nesting.loaded_csv_path.clone() {
                 if let Err(err) = self.csv_viewer.load_file_silent(&path) {
                     self.set_status(format!("Błąd otwarcia CSV: {err}"));
@@ -1576,18 +1647,25 @@ impl NanxingStudioApp {
                 return;
             } else {
                 self.open_csv_edges_dialog();
-                if self.csv_viewer.document().is_none() {
+                if self.csv_viewer.document().is_none() && self.loaded_csv_groups.is_empty() {
                     return;
                 }
             }
         }
-        let matched_row = self.panels.get(self.selected_idx).and_then(|loaded| {
-            self.csv_viewer.document().and_then(|doc| {
-                match_panel_to_csv_doc(doc, &loaded.file_stem, &loaded.dxf_program, &loaded.program.edges)
-                    .map(|m| m.row_idx)
-            })
-        });
-        self.csv_viewer.open_and_focus_row(matched_row);
+        let matched = self
+            .panels
+            .get(self.selected_idx)
+            .and_then(|loaded| self.match_panel_in_loaded_csvs(loaded));
+        if let Some((Some(gi), m)) = matched {
+            if let Some(grp) = self.loaded_csv_groups.get(gi) {
+                self.csv_viewer
+                    .replace_document(grp.doc.clone(), Some(grp.path.clone()));
+            }
+            self.csv_viewer.open_and_focus_row(Some(m.row_idx));
+        } else {
+            let row_idx = matched.map(|(_, m)| m.row_idx);
+            self.csv_viewer.open_and_focus_row(row_idx);
+        }
     }
 
     fn sync_step_to_loaded_csv(&mut self) -> Option<usize> {
@@ -1631,10 +1709,13 @@ impl NanxingStudioApp {
             if let Some(doc) = self.csv_viewer.document() {
                 match doc.save_to_file(&path) {
                     Ok(()) => {
-                        self.set_status(format!(
-                            "Zapisano CSV produkcyjny ({updated} zaktualizowanych wierszy): {}",
-                            path.display()
-                        ));
+                        self.set_export_status(
+                            format!(
+                                "Zapisano CSV produkcyjny ({updated} zaktualizowanych wierszy): {}",
+                                path.display()
+                            ),
+                            false,
+                        );
                     }
                     Err(err) => self.set_status(format!("Błąd zapisu CSV: {err}")),
                 }
@@ -1740,7 +1821,10 @@ impl NanxingStudioApp {
         }
         match self.attach_csv_file(out_path) {
             Ok(msg) => {
-                self.set_status(format!("Utworzono CSV produkcyjny ({} poz.) · {msg}", items.len()));
+                self.set_export_status(
+                    format!("Utworzono CSV produkcyjny ({} poz.) · {msg}", items.len()),
+                    false,
+                );
                 self.open_csv_viewer();
             }
             Err(err) => self.set_status(format!("Zapisano CSV, ale błąd podpięcia: {err}")),
@@ -1823,18 +1907,21 @@ impl NanxingStudioApp {
         match save_program_scx_passes(&panel.program, &panel.file_stem, &scx_dir, &opts) {
             Ok(paths) if !paths.is_empty() => {
                 if paths.len() == 1 {
-                    self.set_status(format!("Zapisano SCX: {}", paths[0].display()));
+                    self.set_export_status(format!("Zapisano SCX: {}", paths[0].display()), true);
                 } else {
                     let names: Vec<String> = paths
                         .iter()
                         .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(String::from))
                         .collect();
-                    self.set_status(format!(
-                        "Zapisano {} pliki SCX ({}) → {}",
-                        paths.len(),
-                        names.join(", "),
-                        scx_dir.display()
-                    ));
+                    self.set_export_status(
+                        format!(
+                            "Zapisano {} pliki SCX ({}) → {}",
+                            paths.len(),
+                            names.join(", "),
+                            scx_dir.display()
+                        ),
+                        true,
+                    );
                 }
             }
             Ok(_) => self.set_status("Pominięto SCX — formatka pusta (0 operacji)"),
@@ -1854,7 +1941,9 @@ impl NanxingStudioApp {
         let (_, dxf_dir) = self.export_dirs_for_panel(panel);
         let dxf_opts = self.cfg.to_dxf_options();
         match save_program_dxf(&panel.dxf_program, &panel.file_stem, &dxf_dir, &dxf_opts) {
-            Ok(path) => self.set_status(format!("Zapisano DXF: {}", path.display())),
+            Ok(path) => {
+                self.set_export_status(format!("Zapisano DXF: {}", path.display()), true);
+            }
             Err(err) => self.set_status(format!("Błąd zapisu DXF: {err}")),
         }
     }
@@ -1920,11 +2009,14 @@ impl NanxingStudioApp {
         } else {
             String::new()
         };
-        self.set_status(format!(
-            "Pełny eksport: {scx_saved} SCX{str2_note} → {} (pominięte: {scx_skipped}) · {dxf_saved} DXF → {}",
-            last_scx_dir.display(),
-            last_dxf_dir.display()
-        ));
+        self.set_export_status(
+            format!(
+                "Pełny eksport: {scx_saved} SCX{str2_note} → {} (pominięte: {scx_skipped}) · {dxf_saved} DXF → {}",
+                last_scx_dir.display(),
+                last_dxf_dir.display()
+            ),
+            false,
+        );
     }
 
     fn export_all_scx(&mut self) {
@@ -1966,10 +2058,13 @@ impl NanxingStudioApp {
         } else {
             String::new()
         };
-        self.set_status(format!(
-            "Zapisano {saved} plików SCX{str2_note} → {} (pominięte: {skipped})",
-            last_dir.display()
-        ));
+        self.set_export_status(
+            format!(
+                "Zapisano {saved} plików SCX{str2_note} → {} (pominięte: {skipped})",
+                last_dir.display()
+            ),
+            false,
+        );
     }
 
     fn export_all_dxf(&mut self) {
@@ -1999,10 +2094,13 @@ impl NanxingStudioApp {
                 }
             }
         }
-        self.set_status(format!(
-            "Zapisano {saved} plików DXF -> {} (pominięte ręcznie: {skipped})",
-            last_dir.display()
-        ));
+        self.set_export_status(
+            format!(
+                "Zapisano {saved} plików DXF -> {} (pominięte ręcznie: {skipped})",
+                last_dir.display()
+            ),
+            false,
+        );
     }
 
     fn open_export_modal(&mut self, kind: ExportModalKind) {
@@ -3440,14 +3538,9 @@ impl NanxingStudioApp {
                             if rem_w >= 64.0 && self.panels.get(self.selected_idx).is_some() {
                                 let mut csv_parts: Vec<String> = Vec::new();
                                 if let Some(loaded) = self.panels.get(self.selected_idx) {
-                                    let csv_m = self.csv_viewer.document().and_then(|doc| {
-                                        match_panel_to_csv_doc(
-                                            doc,
-                                            &loaded.file_stem,
-                                            &loaded.dxf_program,
-                                            &loaded.program.edges,
-                                        )
-                                    });
+                                    let csv_m = self
+                                        .match_panel_in_loaded_csvs(loaded)
+                                        .map(|(_, m)| m);
                                     if let Some(mat) = csv_m
                                         .as_ref()
                                         .map(|m| m.csv_material.trim())
@@ -3733,15 +3826,19 @@ impl NanxingStudioApp {
         }
         if do_save_csv {
             self.save_or_create_production_csv();
+            self.push_disabled_ops_toast(ctx, false);
         }
         if do_create_csv {
             self.create_production_csv_from_parts_dialog();
+            self.push_disabled_ops_toast(ctx, false);
         }
         if do_export_cur_scx {
             self.export_current_scx();
+            self.push_disabled_ops_toast(ctx, true);
         }
         if do_export_cur_dxf {
             self.export_current_dxf();
+            self.push_disabled_ops_toast(ctx, true);
         }
         if let Some(kind) = export_kind {
             self.open_export_modal(kind);
@@ -4111,7 +4208,15 @@ impl NanxingStudioApp {
                     );
                     self.nesting.search_query = nest_q;
                     if let Some(msg) = msg_opt {
-                        self.set_status(msg);
+                        let is_exp = msg.starts_with("Zapisano")
+                            || msg.starts_with("Wyeksportowano")
+                            || msg.starts_with("Utworzono");
+                        if is_exp {
+                            self.set_export_status(msg, false);
+                            self.push_disabled_ops_toast(ctx, false);
+                        } else {
+                            self.set_status(msg);
+                        }
                     }
                     return;
                 }
@@ -4258,9 +4363,23 @@ impl NanxingStudioApp {
                     .iter()
                     .enumerate()
                     .filter(|(_, p)| {
+                        let matched_doc = self
+                            .loaded_csv_groups
+                            .iter()
+                            .map(|g| &g.doc)
+                            .find(|doc| {
+                                match_panel_to_csv_doc(
+                                    doc,
+                                    &p.file_stem,
+                                    &p.dxf_program,
+                                    &p.program.edges,
+                                )
+                                .is_some()
+                            })
+                            .or(csv_doc_search);
                         if !panel_matches_search_query(
                             p,
-                            csv_doc_search,
+                            matched_doc,
                             &self.search_query,
                             drawer_dk_search,
                         ) {
@@ -4553,14 +4672,9 @@ impl NanxingStudioApp {
                                 );
 
                                 // Dane kafelka
-                                let csv_m = self.csv_viewer.document().and_then(|doc| {
-                                    match_panel_to_csv_doc(
-                                        doc,
-                                        &loaded.file_stem,
-                                        &loaded.dxf_program,
-                                        &loaded.program.edges,
-                                    )
-                                });
+                                let csv_m = self
+                                    .match_panel_in_loaded_csvs(loaded)
+                                    .map(|(_, m)| m);
                                 let qty = loaded
                                     .csv_enrichment
                                     .qty
@@ -5833,6 +5947,7 @@ impl NanxingStudioApp {
                                                     diameter,
                                                     depth,
                                                     is_through,
+                                                    ..
                                                 } => (
                                                     *face,
                                                     if *is_through {
@@ -6575,7 +6690,15 @@ impl NanxingStudioApp {
                         self.save_config();
                     }
                     if let Some(m) = msg_opt {
-                        self.set_status(m);
+                        let is_exp = m.starts_with("Zapisano")
+                            || m.starts_with("Wyeksportowano")
+                            || m.starts_with("Utworzono");
+                        if is_exp {
+                            self.set_export_status(m, false);
+                            self.push_disabled_ops_toast(ctx, false);
+                        } else {
+                            self.set_status(m);
+                        }
                     }
                     return;
                 }
@@ -6873,6 +6996,9 @@ impl NanxingStudioApp {
                                 crate::viewport::PartsCanvasTool::AddSlantStrip => {
                                     Some(crate::layers::Layer::Strip)
                                 }
+                                crate::viewport::PartsCanvasTool::AssignOpTarget => {
+                                    Some(crate::layers::Layer::Machining)
+                                }
                                 _ => None,
                             };
                             let prev_l = tool_layer(self.prev_parts_tool);
@@ -7077,45 +7203,160 @@ impl NanxingStudioApp {
                             self.mill_dlg.open_for(real_i, &panel.program);
                         }
                     }
-                    ViewportAction::ToggleInformativeCutout(pass_op_i) => {
-                        self.push_undo("otwór informacyjny (nesting)");
+                    ViewportAction::ApplyOpAssign { op_idx, mode } => {
                         let conv_opts = self.cfg.to_convert_options();
-                        let mut status_txt = None;
-                        if let Some(panel) = self.panels.get_mut(self.selected_idx) {
-                            let real_i = map_pass1_idx_to_program_idx(
-                                &panel.program,
-                                pass_op_i,
-                                self.cfg.saw_blade_thickness,
-                                self.cfg.max_saw_groove_width,
-                            );
-                            if let Some(Operation::MillPocket {
-                                informative_only, ..
-                            }) = panel.program.operations.get_mut(real_i)
-                            {
-                                *informative_only = !*informative_only;
-                                let new_inf = *informative_only;
-                                if let Some(Operation::MillPocket {
-                                    informative_only: dxf_inf,
-                                    ..
-                                }) = panel.dxf_program.operations.get_mut(real_i)
-                                {
-                                    *dxf_inf = new_inf;
+                        let mut status_ok: Option<String> = None;
+                        let mut status_warn: Option<String> = None;
+                        let mut did_mutate = false;
+                        // Wstępna walidacja bez tworzenia wpisu Undo przy zablokowanej operacji.
+                        let check_res = self
+                            .panels
+                            .get(self.selected_idx)
+                            .and_then(|p| p.program.operations.get(op_idx))
+                            .map(|op| match mode {
+                                OpAssignMode::Auto
+                                | OpAssignMode::DrillScx
+                                | OpAssignMode::Disable => Ok(()),
+                                OpAssignMode::Nesting => {
+                                    op.can_assign_nesting().map_err(|s| s.to_string())
                                 }
-                                status_txt = Some(if new_inf {
-                                    format!(
-                                        "{}: wycięcie oznaczone jako informacyjne (wycięte w nestingu, bez Type=\"3\")",
-                                        panel.program.name
-                                    )
-                                } else {
-                                    format!(
-                                        "{}: przywrócono frezowanie wycięcia (<Machining Type=\"3\">)",
-                                        panel.program.name
-                                    )
-                                });
+                                OpAssignMode::Holes => {
+                                    if op.can_toggle_hole_to_mill() {
+                                        Ok(())
+                                    } else {
+                                        Err("Tryb OTWORY działa tylko dla otworów Ø ≥ 12.5 mm"
+                                            .to_string())
+                                    }
+                                }
+                            });
+                        match check_res {
+                            Some(Err(err_msg)) => {
+                                status_warn = Some(err_msg);
                             }
-                            recompute_panel_warnings(&mut panel.program, &conv_opts);
+                            Some(Ok(())) => {
+                                self.push_undo("przypisanie obróbki do maszyny");
+                                if let Some(panel) = self.panels.get_mut(self.selected_idx) {
+                                    let p_name = panel.program.name.clone();
+                                    match mode {
+                                        OpAssignMode::Auto => {
+                                            if let Some(op) =
+                                                panel.program.operations.get_mut(op_idx)
+                                            {
+                                                if op.op_target() != OpTarget::Auto {
+                                                    op.set_op_target(OpTarget::Auto);
+                                                    if let Some(d_op) =
+                                                        panel.dxf_program.operations.get_mut(op_idx)
+                                                    {
+                                                        d_op.set_op_target(OpTarget::Auto);
+                                                    }
+                                                    did_mutate = true;
+                                                    status_ok = Some(format!(
+                                                        "{p_name}: operacja N{:03} → AUTO",
+                                                        (op_idx + 1) * 10
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        OpAssignMode::Nesting => {
+                                            if let Some(op) =
+                                                panel.program.operations.get_mut(op_idx)
+                                            {
+                                                if op.op_target() != OpTarget::Nesting {
+                                                    op.set_op_target(OpTarget::Nesting);
+                                                    if let Some(d_op) =
+                                                        panel.dxf_program.operations.get_mut(op_idx)
+                                                    {
+                                                        d_op.set_op_target(OpTarget::Nesting);
+                                                    }
+                                                    did_mutate = true;
+                                                    status_ok = Some(format!(
+                                                        "{p_name}: operacja N{:03} → NESTING (DXF/CIX)",
+                                                        (op_idx + 1) * 10
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        OpAssignMode::DrillScx => {
+                                            if let Some(op) =
+                                                panel.program.operations.get_mut(op_idx)
+                                            {
+                                                if op.op_target() != OpTarget::DrillScx {
+                                                    op.set_op_target(OpTarget::DrillScx);
+                                                    if let Some(d_op) =
+                                                        panel.dxf_program.operations.get_mut(op_idx)
+                                                    {
+                                                        d_op.set_op_target(OpTarget::DrillScx);
+                                                    }
+                                                    did_mutate = true;
+                                                    status_ok = Some(format!(
+                                                        "{p_name}: operacja N{:03} → WIERTARKA (SCX)",
+                                                        (op_idx + 1) * 10
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        OpAssignMode::Holes => {
+                                            if let Some(Operation::VerticalDrill {
+                                                mill_as_pocket,
+                                                diameter,
+                                                ..
+                                            }) = panel.program.operations.get_mut(op_idx)
+                                            {
+                                                *mill_as_pocket = !*mill_as_pocket;
+                                                let now_mill = *mill_as_pocket;
+                                                let dia = *diameter;
+                                                if let Some(Operation::VerticalDrill {
+                                                    mill_as_pocket: d_mill,
+                                                    ..
+                                                }) = panel.dxf_program.operations.get_mut(op_idx)
+                                                {
+                                                    *d_mill = now_mill;
+                                                }
+                                                did_mutate = true;
+                                                status_ok = Some(if now_mill {
+                                                    format!(
+                                                        "{p_name}: otwór Ø{dia:.1} N{:03} → frezowanie",
+                                                        (op_idx + 1) * 10
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{p_name}: otwór Ø{dia:.1} N{:03} → wiercenie",
+                                                        (op_idx + 1) * 10
+                                                    )
+                                                });
+                                            }
+                                        }
+                                        OpAssignMode::Disable => {
+                                            if op_idx < panel.program.operations.len() {
+                                                let now_disabled = !panel.program.is_op_disabled(op_idx);
+                                                panel.program.set_op_disabled(op_idx, now_disabled);
+                                                panel.dxf_program.set_op_disabled(op_idx, now_disabled);
+                                                did_mutate = true;
+                                                status_ok = Some(if now_disabled {
+                                                    format!(
+                                                        "{p_name}: operacja N{:03} → DEZAKTYWOWANA (bez obróbki; linie GEO na warstwie DEZAKTYWOWANE w DXF/CIX)",
+                                                        (op_idx + 1) * 10
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{p_name}: operacja N{:03} → przywrócona",
+                                                        (op_idx + 1) * 10
+                                                    )
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if did_mutate {
+                                        recompute_panel_warnings(&mut panel.program, &conv_opts);
+                                    }
+                                }
+                            }
+                            None => {}
                         }
-                        if let Some(msg) = status_txt {
+                        if let Some(msg) = status_warn {
+                            self.set_status(msg.clone());
+                            ui_kit::push_toast(ctx, ToastKind::Warning, msg);
+                        } else if let Some(msg) = status_ok {
                             self.set_status(msg);
                         }
                     }
@@ -8030,22 +8271,6 @@ impl NanxingStudioApp {
             }
         }
 
-        let (doc_clone, csv_path, csv_name) = if let Some(grp) = self.loaded_csv_groups.first() {
-            (grp.doc.clone(), Some(grp.path.clone()), grp.filename.clone())
-        } else if let Some(doc) = self.csv_viewer.document() {
-            let p = self.nesting.loaded_csv_path.clone();
-            let nm = p
-                .as_ref()
-                .and_then(|pp| pp.file_name())
-                .and_then(|s| s.to_str())
-                .unwrap_or("zamowienie.csv")
-                .to_string();
-            (doc.clone(), p, nm)
-        } else {
-            self.set_status("Brak wczytanego dokumentu CSV");
-            return;
-        };
-
         let inputs: Vec<tekton_core::step_csv_pairing::StepPanelInput<'_>> = self
             .panels
             .iter()
@@ -8058,6 +8283,79 @@ impl NanxingStudioApp {
                 route: p.effective_route(),
             })
             .collect();
+
+        if !self.loaded_csv_groups.is_empty() {
+            if self.loaded_csv_groups.len() == 1 {
+                let grp = &self.loaded_csv_groups[0];
+                let report = tekton_core::step_csv_pairing::run_step_csv_pairing(
+                    &inputs,
+                    &grp.doc,
+                    &grp.filename,
+                    self.cfg.sticker_drawer_order_dk,
+                );
+                self.pairing_modal = Some(PairingModalState::new(
+                    grp.doc.clone(),
+                    report,
+                    Some(grp.path.clone()),
+                ));
+            } else {
+                let csv_refs: Vec<(
+                    &CsvTableDocument,
+                    &str,
+                    Option<&tekton_core::step_csv_pairing::CsvColumnMap>,
+                )> = self
+                    .loaded_csv_groups
+                    .iter()
+                    .map(|g| (&g.doc, g.filename.as_str(), None))
+                    .collect();
+                let (per_csv, unmatched) =
+                    tekton_core::step_csv_pairing::partition_panels_across_csvs(
+                        &inputs,
+                        &csv_refs,
+                        self.cfg.sticker_drawer_order_dk,
+                    );
+                let mut entries = Vec::with_capacity(self.loaded_csv_groups.len());
+                for (gi, grp) in self.loaded_csv_groups.iter().enumerate() {
+                    let sub_inputs: Vec<tekton_core::step_csv_pairing::StepPanelInput<'_>> =
+                        per_csv[gi]
+                            .iter()
+                            .filter_map(|&pi| inputs.get(pi).cloned())
+                            .collect();
+                    let report = tekton_core::step_csv_pairing::run_step_csv_pairing(
+                        &sub_inputs,
+                        &grp.doc,
+                        &grp.filename,
+                        self.cfg.sticker_drawer_order_dk,
+                    );
+                    entries.push(PairingCsvEntry {
+                        filename: grp.filename.clone(),
+                        column_map: report.column_map.clone(),
+                        client_input: report.detected_client.clone(),
+                        order_input: report.detected_order.clone(),
+                        fallback_material_input: String::new(),
+                        source_doc: grp.doc.clone(),
+                        report,
+                        source_csv_path: Some(grp.path.clone()),
+                    });
+                }
+                self.pairing_modal =
+                    Some(PairingModalState::from_entries(entries, unmatched.len()));
+            }
+            return;
+        }
+
+        let Some(doc) = self.csv_viewer.document() else {
+            self.set_status("Brak wczytanego dokumentu CSV");
+            return;
+        };
+        let doc_clone = doc.clone();
+        let csv_path = self.nesting.loaded_csv_path.clone();
+        let csv_name = csv_path
+            .as_ref()
+            .and_then(|pp| pp.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("zamowienie.csv")
+            .to_string();
 
         let report = tekton_core::step_csv_pairing::run_step_csv_pairing(
             &inputs,
@@ -8181,6 +8479,7 @@ impl NanxingStudioApp {
                 self.pairing_modal = Some(state);
             }
             PairingModalAction::RecomputePairing => {
+                state.sync_active_to_entries();
                 let inputs: Vec<tekton_core::step_csv_pairing::StepPanelInput<'_>> = self
                     .panels
                     .iter()
@@ -8193,17 +8492,55 @@ impl NanxingStudioApp {
                         route: p.effective_route(),
                     })
                     .collect();
-                state.report = tekton_core::step_csv_pairing::run_step_csv_pairing_with_map(
-                    &inputs,
-                    &state.source_doc,
-                    &state.report.csv_filename,
-                    self.cfg.sticker_drawer_order_dk,
-                    &state.column_map,
-                );
+                if state.entries.len() > 1 {
+                    let csv_refs: Vec<(
+                        &CsvTableDocument,
+                        &str,
+                        Option<&tekton_core::step_csv_pairing::CsvColumnMap>,
+                    )> = state
+                        .entries
+                        .iter()
+                        .map(|e| (&e.source_doc, e.filename.as_str(), Some(&e.column_map)))
+                        .collect();
+                    let (per_csv, unmatched) =
+                        tekton_core::step_csv_pairing::partition_panels_across_csvs(
+                            &inputs,
+                            &csv_refs,
+                            self.cfg.sticker_drawer_order_dk,
+                        );
+                    state.unmatched_step_count = unmatched.len();
+                    for (ei, entry) in state.entries.iter_mut().enumerate() {
+                        let sub_inputs: Vec<tekton_core::step_csv_pairing::StepPanelInput<'_>> =
+                            per_csv[ei]
+                                .iter()
+                                .filter_map(|&pi| inputs.get(pi).cloned())
+                                .collect();
+                        entry.report = tekton_core::step_csv_pairing::run_step_csv_pairing_with_map(
+                            &sub_inputs,
+                            &entry.source_doc,
+                            &entry.filename,
+                            self.cfg.sticker_drawer_order_dk,
+                            &entry.column_map,
+                        );
+                    }
+                    if let Some(active) = state.entries.get(state.active_entry_idx) {
+                        state.report = active.report.clone();
+                    }
+                } else {
+                    state.report = tekton_core::step_csv_pairing::run_step_csv_pairing_with_map(
+                        &inputs,
+                        &state.source_doc,
+                        &state.report.csv_filename,
+                        self.cfg.sticker_drawer_order_dk,
+                        &state.column_map,
+                    );
+                    state.sync_active_to_entries();
+                }
                 state.export_status = None;
                 self.pairing_modal = Some(state);
             }
             PairingModalAction::ExportProductionCsv => {
+                state.sync_active_to_entries();
                 let default_name = state
                     .source_csv_path
                     .as_ref()
@@ -8245,32 +8582,59 @@ impl NanxingStudioApp {
                 self.pairing_modal = Some(state);
             }
             PairingModalAction::ApplyAndClose => {
-                self.apply_pairing_report(&state.report, &state.fallback_material_input);
-                // Przepisz w pamięci dokument CSV do standardu Tekton (28 kolumn),
-                // aby Tabela CSV, lewy panel i Nesting od razu korzystały z ustandaryzowanej tabeli.
+                state.sync_active_to_entries();
                 let strip_words = self.cfg.material_strip_words_list();
-                let std_doc = tekton_core::step_csv_pairing::build_tekton_standard_csv_with_strip_words(
-                    &state.report,
-                    &state.client_input,
-                    &state.order_input,
-                    &state.fallback_material_input,
-                    &strip_words,
-                );
-                if let Some(ref src_path) = state.source_csv_path {
-                    if let Some(grp) = self
-                        .loaded_csv_groups
-                        .iter_mut()
-                        .find(|g| &g.path == src_path)
-                    {
-                        grp.doc = std_doc.clone();
-                    } else if let Some(grp) = self.loaded_csv_groups.first_mut() {
+                let fallback_client = state.client_input.trim().to_string();
+                let fallback_order = state.order_input.trim().to_string();
+                let fallback_mat_global = state.fallback_material_input.trim().to_string();
+
+                let mut active_std_doc: Option<(CsvTableDocument, Option<PathBuf>)> = None;
+                for (ei, entry) in state.entries.iter().enumerate() {
+                    let eff_client = if !entry.client_input.trim().is_empty() {
+                        entry.client_input.trim()
+                    } else {
+                        fallback_client.as_str()
+                    };
+                    let eff_order = if !entry.order_input.trim().is_empty() {
+                        entry.order_input.trim()
+                    } else {
+                        fallback_order.as_str()
+                    };
+                    let eff_mat = if !entry.fallback_material_input.trim().is_empty() {
+                        entry.fallback_material_input.trim()
+                    } else {
+                        fallback_mat_global.as_str()
+                    };
+
+                    self.apply_pairing_report(&entry.report, eff_mat);
+                    let std_doc =
+                        tekton_core::step_csv_pairing::build_tekton_standard_csv_with_strip_words(
+                            &entry.report,
+                            eff_client,
+                            eff_order,
+                            eff_mat,
+                            &strip_words,
+                        );
+                    if let Some(ref src_path) = entry.source_csv_path {
+                        if let Some(grp) = self
+                            .loaded_csv_groups
+                            .iter_mut()
+                            .find(|g| &g.path == src_path)
+                        {
+                            grp.doc = std_doc.clone();
+                        } else if let Some(grp) = self.loaded_csv_groups.get_mut(ei) {
+                            grp.doc = std_doc.clone();
+                        }
+                    } else if let Some(grp) = self.loaded_csv_groups.get_mut(ei) {
                         grp.doc = std_doc.clone();
                     }
-                } else if let Some(grp) = self.loaded_csv_groups.first_mut() {
-                    grp.doc = std_doc.clone();
+                    if ei == state.active_entry_idx || active_std_doc.is_none() {
+                        active_std_doc = Some((std_doc, entry.source_csv_path.clone()));
+                    }
                 }
-                self.csv_viewer
-                    .replace_document(std_doc, state.source_csv_path.clone());
+                if let Some((std_doc, src_path)) = active_std_doc {
+                    self.csv_viewer.replace_document(std_doc, src_path);
+                }
                 self.csv_matched_panels = self
                     .panels
                     .iter()
@@ -8693,6 +9057,10 @@ impl NanxingStudioApp {
                     .size(FS_MD)
                     .color(TX_3),
                 );
+                if let Some(warn) = self.disabled_ops_export_warning(false) {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(warn).size(FS_SM).color(WARN));
+                }
             },
             |ui| {
                 let cta_lbl = format!("Eksportuj {total_files} plików");
@@ -8732,6 +9100,7 @@ impl NanxingStudioApp {
                 ExportModalKind::DxfOnly => self.export_all_dxf(),
             }
             ui_kit::push_toast(ctx, ToastKind::Success, self.status_msg.clone());
+            self.push_disabled_ops_toast(ctx, false);
             self.active_modal = None;
         } else if closed || cancel_clicked {
             self.active_modal = None;

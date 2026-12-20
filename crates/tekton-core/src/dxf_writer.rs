@@ -106,9 +106,15 @@ pub const ACI_CYAN: i32 = 4; // acamCYAN (WIERCENIE)
 pub const ACI_NUTOWANIE: i32 = 5; // acamBLUE (NUTOWANIE oraz wręg w kolorze nutowania)
 pub const ACI_MAGENTA: i32 = 6; // acamMAGENTA (STRZALKA)
 pub const ACI_GABARYT: i32 = 8; // szary CAD (GABARYT — prostokątny bounding box)
+pub const ACI_DISABLED: i32 = 8; // szary CAD (DEZAKTYWOWANE — geometria pomocnicza bez obróbki)
 pub const ACI_LAMELLO_EDGE: i32 = 30; // pomarańczowy (LAMELLO_BOK — łuki w krawędziach)
 pub const ACI_CABINEO: i32 = 40; // złoto-bursztynowy (CABINEO — złączki Lamello Cabineo + kołnierz)
 pub const ACI_LAMELLO_FACE: i32 = 211; // jasny fiolet (LAMELLO_POW — gniazda "kości" w powierzchni)
+
+/// Warstwa DXF dla operacji dezaktywowanych — sama geometria / linie bez obróbki (w CIX jako czyste `GEO`).
+pub const LAYER_DEZAKTYWOWANE: &str = "DEZAKTYWOWANE";
+/// Warstwa DXF dla podcięć konturu (`ContourCut`) przełączonych ręcznie na Wiertarkę — tylko linia `GEO` w CIX.
+pub const LAYER_FREZOWANIE_WIERTARKA: &str = "FREZOWANIE_WIERTARKA";
 
 /// Konwertuje numer koloru AutoCAD Color Index (`ACI`) na czytelny kolor RGB do podglądu CAD na czarnym tle.
 pub fn aci_to_rgb(aci: i32) -> [u8; 3] {
@@ -577,8 +583,7 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
     ensure_layer(&mut layers, &lyr_gab, ACI_GABARYT);
     ensure_layer(&mut layers, &lyr_kon, ACI_RED);
 
-    let pure_rect = is_pure_bounding_rect(&panel.outline, l, w);
-    let outline_dxf_pts: Vec<Point2> = panel
+    let mut outline_dxf_pts: Vec<Point2> = panel
         .outline
         .iter()
         .map(|pt| {
@@ -592,6 +597,54 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
             }
         })
         .collect();
+
+    // Łatanie konturu zewnętrznego (KONTUR) do prostokątnego bounding boxa dla krawędzi
+    // dotkniętych przez `ContourCut` ręcznie ustawionych na `OpTarget::DrillScx` (Wiertarka)
+    // lub dezaktywowanych (`DEZAKTYWOWANE` — bez obróbki, sama linia GEO w DXF/CIX).
+    let mut drill_scx_cut_polylines: Vec<Vec<DxfVertex>> = Vec::new();
+    let mut disabled_cut_polylines: Vec<Vec<DxfVertex>> = Vec::new();
+    for (op_idx, op) in panel.operations.iter().enumerate() {
+        let is_disabled = panel.is_op_disabled(op_idx);
+        if let Operation::ContourCut { chain, target, .. } = op {
+            if (is_disabled || *target == crate::model::OpTarget::DrillScx) && chain.len() >= 2 {
+                let chain_dxf: Vec<Point2> = chain
+                    .iter()
+                    .map(|pt| {
+                        let (dx, dy) = to_dxf_xy(panel, pt.x, pt.y);
+                        Point2 {
+                            x: dx,
+                            y: dy,
+                            radius2: pt.radius2,
+                            bulge: pt.bulge,
+                            banded: pt.banded,
+                        }
+                    })
+                    .collect();
+                patch_outline_for_drill_scx_contour_cut(&mut outline_dxf_pts, &chain_dxf, l, w);
+                let verts: Vec<DxfVertex> = chain_dxf
+                    .iter()
+                    .map(|p| DxfVertex::with_bulge(p.x, p.y, p.bulge))
+                    .collect();
+                if is_disabled {
+                    disabled_cut_polylines.push(verts);
+                } else {
+                    drill_scx_cut_polylines.push(verts);
+                }
+            }
+        }
+    }
+    let pure_rect = is_pure_bounding_rect(
+        &outline_dxf_pts
+            .iter()
+            .map(|p| Point2 {
+                x: l - p.x,
+                y: w - p.y,
+                ..*p
+            })
+            .collect::<Vec<_>>(),
+        l,
+        w,
+    );
 
     let rect_verts = vec![
         DxfVertex::plain(0.0, 0.0),
@@ -634,8 +687,9 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
         });
     }
 
-    // 2. Operacje technologiczne z `PanelProgram`
-    for op in &panel.operations {
+    // 2. Operacje technologiczne z `PanelProgram` (dezaktywowane trafiają na `DEZAKTYWOWANE` jako same linie/geometria bez obróbki)
+    for (op_idx, op) in panel.operations.iter().enumerate() {
+        let is_disabled = panel.is_op_disabled(op_idx);
         match op {
             Operation::VerticalDrill {
                 face,
@@ -644,6 +698,8 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
                 diameter,
                 depth,
                 is_through,
+                mill_as_pocket,
+                ..
             } => {
                 if *face == 6 && !opts.include_bottom_ops {
                     continue;
@@ -651,18 +707,21 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
                 if *diameter <= 0.1 {
                     continue;
                 }
-                // Przelotowe otwory większe niż Ø14 mm (> Ø12 frez + 2 mm luzu) trafiają na warstwę FREZOWANIE,
-                // aby w nestingu nie były wiercone puszkowo na wylot (ryzyko wyszczerbienia spodu).
-                let is_drill = *diameter <= (opts.drill_max_dia_mm + 0.05)
+                // Przelotowe otwory większe niż Ø14 mm (> Ø12 frez + 2 mm luzu) oraz otwory przełączone
+                // narzędziem `OTWORY` (`mill_as_pocket`) trafiają na warstwę FREZOWANIE zamiast WIERCENIE.
+                let is_drill = !*mill_as_pocket
+                    && *diameter <= (opts.drill_max_dia_mm + 0.05)
                     && !(*is_through && *diameter > 14.05);
-                if is_drill && !opts.draw_drills {
+                if !is_disabled && is_drill && !opts.draw_drills {
                     continue;
                 }
-                if !is_drill && !opts.draw_milling {
+                if !is_disabled && !is_drill && !opts.draw_milling {
                     continue;
                 }
 
-                let (layer_name, aci) = if !opts.split_drill_and_mill {
+                let (layer_name, aci) = if is_disabled {
+                    (LAYER_DEZAKTYWOWANE.to_string(), ACI_DISABLED)
+                } else if !opts.split_drill_and_mill {
                     (lyr_widmo.clone(), ACI_YELLOW)
                 } else if is_drill {
                     if *is_through || !opts.depth_layers || *depth <= 0.05 {
@@ -684,7 +743,7 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
 
                 ensure_layer(&mut layers, &layer_name, aci);
                 let (cx, cy) = to_dxf_xy(panel, *x, *y);
-                let lt = if *face == 6 && !*is_through {
+                let lt = if is_disabled || (*face == 6 && !*is_through) {
                     Some("DASHED")
                 } else {
                     None
@@ -707,10 +766,15 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
                 depth,
                 ..
             } => {
-                if !opts.draw_side_holes || *diameter <= 0.1 || *depth <= 0.2 {
+                if (!is_disabled && !opts.draw_side_holes) || *diameter <= 0.1 || *depth <= 0.2 {
                     continue;
                 }
-                ensure_layer(&mut layers, &lyr_side, ACI_GREEN);
+                let (layer_name, aci, lt) = if is_disabled {
+                    (LAYER_DEZAKTYWOWANE.to_string(), ACI_DISABLED, Some("DASHED"))
+                } else {
+                    (lyr_side.clone(), ACI_GREEN, None)
+                };
+                ensure_layer(&mut layers, &layer_name, aci);
 
                 if let Some(verts) = build_side_hole_rect_dxf(
                     panel,
@@ -722,9 +786,9 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
                     &contour_segments_dxf,
                 ) {
                     entities.push(DxfEntity::ClosedPolyline {
-                        layer: lyr_side.clone(),
+                        layer: layer_name,
                         color_aci: None,
-                        linetype: None,
+                        linetype: lt,
                         vertices: verts,
                     });
                 }
@@ -745,13 +809,15 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
                 if *face == 6 && !opts.include_bottom_ops {
                     continue;
                 }
-                if !opts.draw_milling || *width <= 0.1 {
+                if (!is_disabled && !opts.draw_milling) || *width <= 0.1 {
                     continue;
                 }
                 let is_thru = *depth >= (panel.thickness - 0.15);
                 // Nutowanie = osobna warstwa (NUTOWANIE / Nutowanie GF..);
                 // Wręg = warstwa frezowania z głębokością (Frezowanie GF..), ale w kolorze nutowania (ACI_NUTOWANIE).
-                let (layer_name, aci, ent_aci) = if !opts.split_drill_and_mill {
+                let (layer_name, aci, ent_aci) = if is_disabled {
+                    (LAYER_DEZAKTYWOWANE.to_string(), ACI_DISABLED, None)
+                } else if !opts.split_drill_and_mill {
                     (lyr_widmo.clone(), ACI_NUTOWANIE, Some(ACI_NUTOWANIE))
                 } else if *is_rabbet {
                     let lname = if !is_thru && *depth > 0.05 {
@@ -777,7 +843,7 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
                     entities.push(DxfEntity::ClosedPolyline {
                         layer: layer_name,
                         color_aci: ent_aci,
-                        linetype: if *face == 6 && !is_thru {
+                        linetype: if is_disabled || (*face == 6 && !is_thru) {
                             Some("DASHED")
                         } else {
                             None
@@ -796,10 +862,15 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
                 ..
             } => {
                 if (1..=4).contains(face) {
-                    if !opts.draw_side_holes || *max_depth <= 0.2 {
+                    if (!is_disabled && !opts.draw_side_holes) || *max_depth <= 0.2 {
                         continue;
                     }
-                    ensure_layer(&mut layers, &lyr_lam_bok, ACI_LAMELLO_EDGE);
+                    let (layer_name, aci, lt) = if is_disabled {
+                        (LAYER_DEZAKTYWOWANE.to_string(), ACI_DISABLED, Some("DASHED"))
+                    } else {
+                        (lyr_lam_bok.clone(), ACI_LAMELLO_EDGE, None)
+                    };
+                    ensure_layer(&mut layers, &layer_name, aci);
                     if let Some(verts) = build_edge_lamello_arc_dxf(
                         panel,
                         *face,
@@ -809,9 +880,9 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
                         &contour_segments_dxf,
                     ) {
                         entities.push(DxfEntity::ClosedPolyline {
-                            layer: lyr_lam_bok.clone(),
+                            layer: layer_name,
                             color_aci: None,
-                            linetype: None,
+                            linetype: lt,
                             vertices: verts,
                         });
                     }
@@ -819,16 +890,25 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
                     if *face == 6 && !opts.include_bottom_ops {
                         continue;
                     }
-                    if !opts.draw_milling {
+                    if !is_disabled && !opts.draw_milling {
                         continue;
                     }
-                    ensure_layer(&mut layers, &lyr_lam_pow, ACI_LAMELLO_FACE);
+                    let (layer_name, aci, lt) = if is_disabled {
+                        (LAYER_DEZAKTYWOWANE.to_string(), ACI_DISABLED, Some("DASHED"))
+                    } else {
+                        (
+                            lyr_lam_pow.clone(),
+                            ACI_LAMELLO_FACE,
+                            if *face == 6 { Some("DASHED") } else { None },
+                        )
+                    };
+                    ensure_layer(&mut layers, &layer_name, aci);
                     let (cx, cy) = to_dxf_xy(panel, *x, *y);
                     let verts = build_face_lamello_bone_dxf(cx, cy, *direction == 'X');
                     entities.push(DxfEntity::ClosedPolyline {
-                        layer: lyr_lam_pow.clone(),
+                        layer: layer_name,
                         color_aci: None,
-                        linetype: if *face == 6 { Some("DASHED") } else { None },
+                        linetype: lt,
                         vertices: verts,
                     });
                 }
@@ -845,18 +925,27 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
                 if *face == 6 && !opts.include_bottom_ops {
                     continue;
                 }
-                if !opts.draw_milling {
+                if !is_disabled && !opts.draw_milling {
                     continue;
                 }
-                let lt = if *face == 6 { Some("DASHED") } else { None };
-
-                let body_layer = if opts.depth_layers && *depth > 0.05 {
-                    format!("{} GF{}", lyr_cabineo, format_depth_suffix(*depth))
+                let lt = if is_disabled || *face == 6 {
+                    Some("DASHED")
                 } else {
-                    lyr_cabineo.clone()
+                    None
+                };
+
+                let (body_layer, body_aci) = if is_disabled {
+                    (LAYER_DEZAKTYWOWANE.to_string(), ACI_DISABLED)
+                } else if opts.depth_layers && *depth > 0.05 {
+                    (
+                        format!("{} GF{}", lyr_cabineo, format_depth_suffix(*depth)),
+                        ACI_CABINEO,
+                    )
+                } else {
+                    (lyr_cabineo.clone(), ACI_CABINEO)
                 };
                 if body_contour.len() >= 2 {
-                    ensure_layer(&mut layers, &body_layer, ACI_CABINEO);
+                    ensure_layer(&mut layers, &body_layer, body_aci);
                     let verts = map_loop_to_dxf_vertices(panel, body_contour);
                     entities.push(DxfEntity::ClosedPolyline {
                         layer: body_layer,
@@ -868,12 +957,17 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
 
                 if let Some(cd) = collar_depth {
                     if *cd > 0.05 && collar_contour.len() >= 2 {
-                        let collar_layer = if opts.depth_layers {
-                            format!("{} GF{}", lyr_cabineo, format_depth_suffix(*cd))
+                        let (collar_layer, collar_aci) = if is_disabled {
+                            (LAYER_DEZAKTYWOWANE.to_string(), ACI_DISABLED)
+                        } else if opts.depth_layers {
+                            (
+                                format!("{} GF{}", lyr_cabineo, format_depth_suffix(*cd)),
+                                ACI_CABINEO,
+                            )
                         } else {
-                            lyr_cabineo.clone()
+                            (lyr_cabineo.clone(), ACI_CABINEO)
                         };
-                        ensure_layer(&mut layers, &collar_layer, ACI_CABINEO);
+                        ensure_layer(&mut layers, &collar_layer, collar_aci);
                         let c_verts = map_loop_to_dxf_vertices(panel, collar_contour);
                         entities.push(DxfEntity::ClosedPolyline {
                             layer: collar_layer,
@@ -896,18 +990,16 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
                 if *face == 6 && !*is_through && !opts.include_bottom_ops {
                     continue;
                 }
-                if !opts.draw_milling {
+                if !is_disabled && !opts.draw_milling {
                     continue;
                 }
                 let is_thru = *is_through || *depth >= (panel.thickness - 0.15);
-                let (layer_name, aci) = resolve_milling_layer(
-                    opts,
-                    &lyr_frez_base,
-                    &lyr_widmo,
-                    *depth,
-                    is_thru,
-                );
-                let lt = if *face == 6 && !is_thru {
+                let (layer_name, aci) = if is_disabled {
+                    (LAYER_DEZAKTYWOWANE.to_string(), ACI_DISABLED)
+                } else {
+                    resolve_milling_layer(opts, &lyr_frez_base, &lyr_widmo, *depth, is_thru)
+                };
+                let lt = if is_disabled || (*face == 6 && !is_thru) {
                     Some("DASHED")
                 } else {
                     None
@@ -938,8 +1030,38 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
                 }
             }
 
-            // Podcięcie konturu zewnętrznego — kształt jest już rysowany na warstwie KONTUR (a obwiednia na GABARYT)
+            // Podcięcie konturu zewnętrznego — kształt jest już rysowany na warstwie KONTUR (lub jako otwarta linia podglądu dla DrillScx / DEZAKTYWOWANE poniżej)
             Operation::ContourCut { .. } => {}
+        }
+    }
+
+    // Otwarte linie podglądu dla `ContourCut` przełączonych ręcznie na Wiertarkę (bez ROUTG w CIX)
+    if !drill_scx_cut_polylines.is_empty() {
+        ensure_layer(&mut layers, LAYER_FREZOWANIE_WIERTARKA, 30);
+        for verts in drill_scx_cut_polylines {
+            if verts.len() >= 2 {
+                entities.push(DxfEntity::OpenPolyline {
+                    layer: LAYER_FREZOWANIE_WIERTARKA.to_string(),
+                    color_aci: None,
+                    linetype: None,
+                    vertices: verts,
+                });
+            }
+        }
+    }
+
+    // Otwarte linie podglądu dla dezaktywowanych `ContourCut` (bez wycięcia w KONTUR i bez ROUTG w CIX)
+    if !disabled_cut_polylines.is_empty() {
+        ensure_layer(&mut layers, LAYER_DEZAKTYWOWANE, ACI_DISABLED);
+        for verts in disabled_cut_polylines {
+            if verts.len() >= 2 {
+                entities.push(DxfEntity::OpenPolyline {
+                    layer: LAYER_DEZAKTYWOWANE.to_string(),
+                    color_aci: None,
+                    linetype: Some("DASHED"),
+                    vertices: verts,
+                });
+            }
         }
     }
 
@@ -985,6 +1107,171 @@ fn map_loop_to_dxf_vertices(panel: &PanelProgram, loop_pts: &[Point2]) -> Vec<Dx
         })
         .collect();
     build_contour_vertices_dxf(&dxf_pts)
+}
+
+/// Wykrywa krawędź bounding boxa `[0..l] × [0..w]`, na której leży punkt (`1=dół`, `2=prawa`, `3=góra`, `4=lewa`).
+fn bbox_edge_of_pt(x: f64, y: f64, l: f64, w: f64, tol: f64) -> Option<u8> {
+    let on_bot = y.abs() <= tol;
+    let on_top = (y - w).abs() <= tol;
+    let on_left = x.abs() <= tol;
+    let on_right = (x - l).abs() <= tol;
+    let hits = usize::from(on_bot) + usize::from(on_top) + usize::from(on_left) + usize::from(on_right);
+    if hits == 1 {
+        if on_bot {
+            Some(1)
+        } else if on_right {
+            Some(2)
+        } else if on_top {
+            Some(3)
+        } else {
+            Some(4)
+        }
+    } else {
+        None
+    }
+}
+
+fn bbox_edge_for_endpoint(end_pt: &Point2, other_pt: &Point2, l: f64, w: f64, tol: f64) -> Option<u8> {
+    if let Some(e) = bbox_edge_of_pt(end_pt.x, end_pt.y, l, w, tol) {
+        return Some(e);
+    }
+    let dx = (other_pt.x - end_pt.x).abs();
+    let dy = (other_pt.y - end_pt.y).abs();
+    let on_bot = end_pt.y.abs() <= tol;
+    let on_top = (end_pt.y - w).abs() <= tol;
+    let on_left = end_pt.x.abs() <= tol;
+    let on_right = (end_pt.x - l).abs() <= tol;
+    if on_bot && (dy >= dx || (!on_left && !on_right)) {
+        Some(1)
+    } else if on_right && (dx >= dy || (!on_bot && !on_top)) {
+        Some(2)
+    } else if on_top && (dy >= dx || (!on_left && !on_right)) {
+        Some(3)
+    } else if on_left {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+fn bbox_corner_between(e1: u8, e2: u8, l: f64, w: f64) -> Option<[f64; 2]> {
+    match (e1, e2) {
+        (1, 2) | (2, 1) => Some([l, 0.0]),
+        (2, 3) | (3, 2) => Some([l, w]),
+        (3, 4) | (4, 3) => Some([0.0, w]),
+        (4, 1) | (1, 4) => Some([0.0, 0.0]),
+        _ => None,
+    }
+}
+
+/// Łata zamknięty kontur `outline` do prostokątnego bounding boxa `[0..l] × [0..w]`
+/// WYŁĄCZNIE na krawędziach zewnętrznych dotkniętych przez `chain_dxf` (narożnik = 2 sąsiednie
+/// krawędzie → wstawia narożnik bbox; wycięcie w 1 krawędzi → prosty odcinek po krawędzi bbox).
+pub fn patch_outline_for_drill_scx_contour_cut(
+    outline: &mut Vec<Point2>,
+    chain_dxf: &[Point2],
+    l: f64,
+    w: f64,
+) {
+    if outline.len() < 3 || chain_dxf.len() < 2 {
+        return;
+    }
+    let pa = chain_dxf[0];
+    let pb = chain_dxf[chain_dxf.len() - 1];
+    let pa_next = chain_dxf[1];
+    let pb_prev = chain_dxf[chain_dxf.len() - 2];
+
+    let nearest_idx = |pt: &Point2| -> Option<(usize, f64)> {
+        outline
+            .iter()
+            .enumerate()
+            .map(|(i, q)| (i, (q.x - pt.x).hypot(q.y - pt.y)))
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+    };
+    let (Some((ia, da)), Some((ib, db))) = (nearest_idx(&pa), nearest_idx(&pb)) else {
+        return;
+    };
+    if da > 2.5 || db > 2.5 || ia == ib {
+        return;
+    }
+
+    let n = outline.len();
+    let arc_dist = |start: usize, end: usize| -> (Vec<usize>, f64) {
+        let mut mids = Vec::new();
+        let mut cur = (start + 1) % n;
+        while cur != end {
+            mids.push(cur);
+            cur = (cur + 1) % n;
+        }
+        let avg = if mids.is_empty() {
+            // Sprawdź punkt środkowy łuku/odcinka (np. 2-punktowe zaokrąglenie `bulge`)
+            let p0 = outline[start];
+            let p1 = outline[end];
+            let mx = 0.5 * (p0.x + p1.x);
+            let my = 0.5 * (p0.y + p1.y);
+            let mut min_d = f64::INFINITY;
+            for c in chain_dxf {
+                min_d = min_d.min((c.x - mx).hypot(c.y - my));
+            }
+            if p0.bulge.abs() > 1e-4 {
+                min_d * 0.5
+            } else {
+                min_d
+            }
+        } else {
+            let mut sum = 0.0;
+            for &mi in &mids {
+                let q = outline[mi];
+                let md = chain_dxf
+                    .iter()
+                    .map(|c| (c.x - q.x).hypot(c.y - q.y))
+                    .fold(f64::INFINITY, f64::min);
+                sum += md;
+            }
+            sum / (mids.len() as f64)
+        };
+        (mids, avg)
+    };
+
+    let (mids_ab, d_ab) = arc_dist(ia, ib);
+    let (mids_ba, d_ba) = arc_dist(ib, ia);
+    let (start_i, end_i, _mids) = if d_ab <= d_ba {
+        (ia, ib, mids_ab)
+    } else {
+        (ib, ia, mids_ba)
+    };
+
+    let ea = bbox_edge_for_endpoint(&pa, &pa_next, l, w, 2.5);
+    let eb = bbox_edge_for_endpoint(&pb, &pb_prev, l, w, 2.5);
+    let Some((edge_a, edge_b)) = ea.zip(eb) else {
+        return;
+    };
+
+    let insert_corner = if edge_a == edge_b {
+        None
+    } else if let Some(c) = bbox_corner_between(edge_a, edge_b, l, w) {
+        Some(Point2::new(c[0], c[1]))
+    } else {
+        return;
+    };
+
+    // Zachowaj wszystkie wierzchołki spoza wycinanego fragmentu (`end_i` ..= `start_i`)
+    let mut new_outline: Vec<Point2> = Vec::with_capacity(outline.len() + 1);
+    let mut cur = end_i;
+    loop {
+        let mut pt = outline[cur];
+        if cur == start_i {
+            pt.bulge = 0.0;
+            new_outline.push(pt);
+            break;
+        }
+        new_outline.push(pt);
+        cur = (cur + 1) % n;
+    }
+    if let Some(corner_pt) = insert_corner {
+        new_outline.push(corner_pt);
+    }
+    *outline = new_outline;
 }
 
 fn resolve_milling_layer(
@@ -1671,6 +1958,8 @@ mod tests {
                     diameter: 8.0,
                     depth: 12.0,
                     is_through: false,
+                    target: Default::default(),
+                    mill_as_pocket: false,
                 },
                 Operation::MillPocket {
                     face: 5,
@@ -1680,6 +1969,7 @@ mod tests {
                     contour: make_circle_loop(300.0, 200.0, 30.0),
                     mill_config: Default::default(),
                     informative_only: false,
+                    target: Default::default(),
                 },
                 Operation::HorizontalDrill {
                     face: 4,
@@ -1703,11 +1993,13 @@ mod tests {
                     is_rabbet: false,
                     prefer_saw: true,
                     mill_config: Default::default(),
+                    target: Default::default(),
                 },
             ],
             edges: EdgeBanding::default(),
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         }
     }
 
@@ -1857,6 +2149,8 @@ mod tests {
             diameter: 10.0,
             depth: 11.0,
             is_through: false,
+            target: Default::default(),
+            mill_as_pocket: false,
         });
         let opts = DxfExportOptions::default();
         let scene = build_dxf_scene(&panel, &opts);
@@ -1898,6 +2192,8 @@ mod tests {
             diameter: 35.0,
             depth: 18.0,
             is_through: true,
+            target: Default::default(),
+            mill_as_pocket: false,
         });
         panel.operations.push(Operation::VerticalDrill {
             face: 5,
@@ -1906,6 +2202,8 @@ mod tests {
             diameter: 35.0,
             depth: 14.0,
             is_through: false,
+            target: Default::default(),
+            mill_as_pocket: false,
         });
         let opts = DxfExportOptions::default();
         let scene = build_dxf_scene(&panel, &opts);
@@ -1922,5 +2220,189 @@ mod tests {
             DxfEntity::Circle { layer, cx, radius, .. }
             if layer == "Wiercenie GW14" && (*cx - 250.0).abs() < 0.1 && (*radius - 17.5).abs() < 0.05
         )));
+    }
+
+    #[test]
+    fn patch_outline_for_drill_scx_corner_preserves_slant_on_other_edge() {
+        // Prostokąt 600x400 z zaokrąglonym rogiem (0, 350) -> (50, 400) oraz skosem na prawym boku (600, 0) -> (550, 400).
+        let mut outline = vec![
+            Point2::new(0.0, 0.0),
+            Point2::new(600.0, 0.0),
+            Point2::new(550.0, 400.0),
+            Point2::new(50.0, 400.0),
+            Point2::with_bulge(0.0, 350.0, 0.4142),
+        ];
+        let chain = vec![
+            Point2::new(50.0, 400.0),
+            Point2::with_bulge(0.0, 350.0, 0.4142),
+        ];
+        patch_outline_for_drill_scx_contour_cut(&mut outline, &chain, 600.0, 400.0);
+        assert!(
+            outline
+                .iter()
+                .any(|v| v.x.abs() < 0.1 && (v.y - 400.0).abs() < 0.1),
+            "Brak wstawionego ostrego narożnika bbox (0, 400): {outline:?}"
+        );
+        assert!(
+            outline
+                .iter()
+                .any(|v| (v.x - 550.0).abs() < 0.1 && (v.y - 400.0).abs() < 0.1),
+            "Skos na prawym boku powinien zostać nietknięty: {outline:?}"
+        );
+    }
+
+    #[test]
+    fn patch_outline_for_drill_scx_single_edge_notch() {
+        // Wcięcie w dolnej krawędzi y=0: (200, 0) -> (200, 50) -> (300, 50) -> (300, 0).
+        let mut outline = vec![
+            Point2::new(0.0, 0.0),
+            Point2::new(200.0, 0.0),
+            Point2::new(200.0, 50.0),
+            Point2::new(300.0, 50.0),
+            Point2::new(300.0, 0.0),
+            Point2::new(600.0, 0.0),
+            Point2::new(600.0, 400.0),
+            Point2::new(0.0, 400.0),
+        ];
+        let chain = vec![
+            Point2::new(200.0, 0.0),
+            Point2::new(200.0, 50.0),
+            Point2::new(300.0, 50.0),
+            Point2::new(300.0, 0.0),
+        ];
+        patch_outline_for_drill_scx_contour_cut(&mut outline, &chain, 600.0, 400.0);
+        assert!(
+            !outline.iter().any(|v| (v.y - 50.0).abs() < 0.1),
+            "Wcięcie na krawędzi powinno zostać załatane wzdłuż y=0: {outline:?}"
+        );
+    }
+
+    #[test]
+    fn contour_cut_drill_scx_emits_frezowanie_wiertarka_open_polyline() {
+        use crate::model::{MillPathConfig, OpTarget, Point2};
+        let mut panel = sample_panel();
+        panel.operations.clear();
+        panel.outline = vec![
+            Point2::new(600.0, 400.0),
+            Point2::new(0.0, 400.0),
+            Point2::new(0.0, 50.0),
+            Point2::new(50.0, 0.0),
+            Point2::new(600.0, 0.0),
+        ];
+        panel.operations.push(Operation::ContourCut {
+            chain: vec![Point2::new(0.0, 50.0), Point2::new(50.0, 0.0)],
+            entry_edge_face: 4,
+            exit_edge_face: 1,
+            scrap_poly: vec![],
+            mill_config: MillPathConfig::default(),
+            target: OpTarget::DrillScx,
+        });
+        let opts = DxfExportOptions::default();
+        let scene = build_dxf_scene(&panel, &opts);
+        assert!(scene.entities.iter().any(|e| matches!(
+            e,
+            DxfEntity::OpenPolyline { layer, .. } if layer == "FREZOWANIE_WIERTARKA"
+        )));
+    }
+
+    #[test]
+    fn disabled_ops_emit_dashed_geometry_on_dezaktywowane_layer() {
+        use crate::model::{MillPathConfig, OpTarget, Point2};
+        let mut panel = sample_panel();
+        panel.operations.clear();
+        panel.outline = vec![
+            Point2::new(600.0, 400.0),
+            Point2::new(0.0, 400.0),
+            Point2::new(0.0, 50.0),
+            Point2::new(50.0, 0.0),
+            Point2::new(600.0, 0.0),
+        ];
+        // 0: VerticalDrill (disabled)
+        panel.operations.push(Operation::VerticalDrill {
+            face: 5,
+            x: 100.0,
+            y: 100.0,
+            diameter: 8.0,
+            depth: 12.0,
+            is_through: false,
+            target: OpTarget::Auto,
+            mill_as_pocket: false,
+        });
+        // 1: Groove (disabled)
+        panel.operations.push(Operation::Groove {
+            face: 5,
+            x: 50.0,
+            y: 200.0,
+            z: 0.0,
+            end_x: 300.0,
+            end_y: 200.0,
+            end_z: 0.0,
+            depth: 8.0,
+            width: 4.0,
+            tool_offset: "0".to_string(),
+            is_rabbet: false,
+            prefer_saw: false,
+            mill_config: MillPathConfig::default(),
+            target: OpTarget::Auto,
+        });
+        // 2: MillPocket circle (disabled)
+        panel.operations.push(Operation::MillPocket {
+            face: 5,
+            depth: 18.0,
+            is_through: true,
+            circle: Some((250.0, 120.0, 35.0)),
+            contour: vec![],
+            mill_config: MillPathConfig::default(),
+            informative_only: false,
+            target: OpTarget::Auto,
+        });
+        // 3: ContourCut (disabled)
+        panel.operations.push(Operation::ContourCut {
+            chain: vec![Point2::new(0.0, 50.0), Point2::new(50.0, 0.0)],
+            entry_edge_face: 4,
+            exit_edge_face: 1,
+            scrap_poly: vec![],
+            mill_config: MillPathConfig::default(),
+            target: OpTarget::Auto,
+        });
+        for idx in 0..4 {
+            panel.set_op_disabled(idx, true);
+        }
+
+        let opts = DxfExportOptions::default();
+        let scene = build_dxf_scene(&panel, &opts);
+
+        assert!(scene
+            .layers
+            .iter()
+            .any(|l| l.name == LAYER_DEZAKTYWOWANE && l.color_aci == ACI_DISABLED));
+
+        let dez_circles = scene
+            .entities
+            .iter()
+            .filter(|e| matches!(e, DxfEntity::Circle { layer, linetype: Some("DASHED"), .. } if layer == LAYER_DEZAKTYWOWANE))
+            .count();
+        let dez_closed = scene
+            .entities
+            .iter()
+            .filter(|e| matches!(e, DxfEntity::ClosedPolyline { layer, linetype: Some("DASHED"), .. } if layer == LAYER_DEZAKTYWOWANE))
+            .count();
+        let dez_open = scene
+            .entities
+            .iter()
+            .filter(|e| matches!(e, DxfEntity::OpenPolyline { layer, linetype: Some("DASHED"), .. } if layer == LAYER_DEZAKTYWOWANE))
+            .count();
+
+        assert_eq!(dez_circles, 2, "VerticalDrill + MillPocket circle on DEZAKTYWOWANE");
+        assert_eq!(dez_closed, 1, "Groove polyline on DEZAKTYWOWANE");
+        assert_eq!(dez_open, 1, "ContourCut open polyline on DEZAKTYWOWANE");
+
+        // Żadna z dezaktywowanych operacji nie trafiła na warstwy obróbcze
+        assert!(!scene.entities.iter().any(|e| {
+            let up = e.layer().to_ascii_uppercase();
+            up.starts_with("WIERCENIE")
+                || up.starts_with("FREZOWANIE")
+                || up.starts_with("NUTOWANIE")
+        }));
     }
 }

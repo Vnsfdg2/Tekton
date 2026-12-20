@@ -66,12 +66,16 @@ pub struct NormalizedStepSolid {
 
 struct StepDoc {
     entities: BTreeMap<u32, (String, String)>,
+    /// `true`, gdy nagłówek STEP wskazuje na eksport z SolidCraft (`obrzeża błękitne`).
+    is_solidcraft: bool,
 }
 
 impl StepDoc {
     fn parse(content: &str) -> Result<Self, String> {
         let mut entities = BTreeMap::new();
         let data_start = content.find("DATA;").map(|i| i + 5).unwrap_or(0);
+        let header_low = content[..data_start.min(content.len())].to_ascii_lowercase();
+        let is_solidcraft = header_low.contains("solidcraft");
         let data_end = content[data_start..]
             .find("ENDSEC;")
             .map(|i| data_start + i)
@@ -111,7 +115,10 @@ impl StepDoc {
         if entities.is_empty() {
             return Err("Nie znaleziono encji STEP w sekcji DATA.".to_string());
         }
-        Ok(Self { entities })
+        Ok(Self {
+            entities,
+            is_solidcraft,
+        })
     }
 
     fn parse_statement(stmt: &str, out: &mut BTreeMap<u32, (String, String)>) {
@@ -1139,6 +1146,12 @@ fn extract_banded_face_ids(doc: &StepDoc) -> std::collections::HashSet<u32> {
         (max_c - min_c) > 0.20
     };
 
+    // W SolidCraft oklejone krawędzie oznaczane są kolorem błękitnym (~RGB 56, 189, 248 / #38BDF8),
+    // podczas gdy dekor płyty (np. Wojskowy zielony ~72, 128, 89) może mieć większą saturację i nie jest obrzeżem.
+    let is_solidcraft_sky_blue = |r: f64, g: f64, b: f64| -> bool {
+        b >= 0.68 && g >= 0.48 && r <= 0.48 && (b - r) >= 0.38 && b >= g
+    };
+
     // Rekurencyjne szukanie `COLOUR_RGB` w grafie stylów (`PRESENTATION_STYLE_ASSIGNMENT` -> `SURFACE_STYLE_USAGE` -> ...)
     fn extract_all_refs(s: &str) -> Vec<u32> {
         let mut refs = Vec::new();
@@ -1214,7 +1227,12 @@ fn extract_banded_face_ids(doc: &StepDoc) -> std::collections::HashSet<u32> {
                 collect_colours(doc, &colours, sref, 0, &mut found_cols);
             }
             for (cname, r, g, b) in found_cols {
-                if is_banding_name(&cname) || is_saturated_edge_color(r, g, b) {
+                let col_match = if doc.is_solidcraft {
+                    is_solidcraft_sky_blue(r, g, b)
+                } else {
+                    is_saturated_edge_color(r, g, b) || is_solidcraft_sky_blue(r, g, b)
+                };
+                if is_banding_name(&cname) || col_match {
                     matched = true;
                     break;
                 }
@@ -1599,6 +1617,55 @@ mod side_profile_tests {
                 assert_eq!(pcv_faces, 1, "PA-01-17 STEP ma tylko 1 ścianę PCV");
                 assert_eq!(prog.edges.active_count(), 1, "PA-01-17 STEP powinien mieć dokładnie 1 bok oklejony");
             }
+        }
+    }
+
+    #[test]
+    fn solidcraft_step_detects_sky_blue_banding_and_ignores_green_decor() {
+        let step_txt = concat!(
+            "ISO-10303-21;\n",
+            "HEADER;\n",
+            "FILE_DESCRIPTION(('SolidCraft model'),'2;1');\n",
+            "FILE_NAME('SC_FRONT.step','',(''),(''),'SolidCraft','SolidCraft','');\n",
+            "ENDSEC;\n",
+            "DATA;\n",
+            "#10=ADVANCED_FACE('',(),#99,.T.);\n",
+            "#11=ADVANCED_FACE('',(),#99,.T.);\n",
+            "#12=ADVANCED_FACE('',(),#99,.T.);\n",
+            "#20=COLOUR_RGB('',0.21960784494876862,0.7411764860153198,0.9725490212440491);\n",
+            "#21=FILL_AREA_STYLE_COLOUR('',#20);\n",
+            "#22=FILL_AREA_STYLE('',(#21));\n",
+            "#23=SURFACE_STYLE_FILL_AREA(#22);\n",
+            "#24=SURFACE_SIDE_STYLE('',(#23));\n",
+            "#25=SURFACE_STYLE_USAGE(.BOTH.,#24);\n",
+            "#26=PRESENTATION_STYLE_ASSIGNMENT((#25));\n",
+            "#27=STYLED_ITEM('color',(#26),#10);\n",
+            "#30=COLOUR_RGB('',0.2823529541492462,0.501960813999176,0.3490196168422699);\n",
+            "#31=FILL_AREA_STYLE_COLOUR('',#30);\n",
+            "#32=FILL_AREA_STYLE('',(#31));\n",
+            "#33=SURFACE_STYLE_FILL_AREA(#32);\n",
+            "#34=SURFACE_SIDE_STYLE('',(#33));\n",
+            "#35=SURFACE_STYLE_USAGE(.BOTH.,#34);\n",
+            "#36=PRESENTATION_STYLE_ASSIGNMENT((#35));\n",
+            "#37=STYLED_ITEM('color',(#36),#11);\n",
+            "ENDSEC;\n",
+            "END-ISO-10303-21;\n"
+        );
+        let doc = StepDoc::parse(step_txt).unwrap();
+        assert!(doc.is_solidcraft);
+        let banded = extract_banded_face_ids(&doc);
+        assert!(banded.contains(&10), "Błękitna ściana SolidCraft powinna być obrzeżem");
+        assert!(!banded.contains(&11), "Kolor dekoru (Wojskowy zielony) nie może być uznany za obrzeże");
+        assert!(!banded.contains(&12), "Ściana bez stylu nie ma obrzeża");
+
+        // Dodatkowe sprawdzenie na prawdziwych plikach SolidCraft jeśli są na dysku
+        let sc_path = std::path::Path::new(r"f:\User\vnsfdg2\Documents\Solid_Dock\STEP\Kuchnia_Zlew\S05_05_18x307x697.step");
+        if sc_path.exists() {
+            let txt = std::fs::read_to_string(sc_path).unwrap();
+            let solid = parse_and_normalize_step(&txt).unwrap();
+            let opts = crate::model::ConvertOptions::default();
+            let prog = crate::detector::detect_panel_program_raw(&solid, "S05_05_18x307x697", &opts);
+            assert_eq!(prog.edges.active_count(), 4, "S05_05 ma 4 błękitne boki w STEP");
         }
     }
 }

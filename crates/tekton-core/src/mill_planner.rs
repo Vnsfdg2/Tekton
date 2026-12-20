@@ -210,6 +210,7 @@ pub fn detect_contour_undercuts(
                     exit_edge_face: exit_face,
                     scrap_poly,
                     mill_config: MillPathConfig::with_lead(default_lead_mm),
+                    target: Default::default(),
                 });
             }
 
@@ -337,6 +338,7 @@ pub fn plan_operation_passes(
             exit_edge_face,
             scrap_poly,
             mill_config,
+            ..
         } => plan_contour_cut_passes(
             chain,
             *entry_edge_face,

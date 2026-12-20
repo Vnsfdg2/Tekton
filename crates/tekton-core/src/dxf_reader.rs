@@ -789,6 +789,8 @@ pub fn extract_through_holes(
             || up.starts_with("NUTOWANIE")
             || up.starts_with("LAMELLO")
             || up.starts_with("CABINEO")
+            || up.starts_with("DEZAKTYWOWANE")
+            || up.starts_with("FREZOWANIE_WIERTARKA")
             || up.contains(" GW")
             || up.contains(" GF")
         {

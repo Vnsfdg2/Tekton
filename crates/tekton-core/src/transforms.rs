@@ -960,9 +960,19 @@ pub fn has_dual_scx_passes_with_saw(
     let f6_top_only = panel
         .operations
         .iter()
-        .filter(|o| op_needs_top_head_from_f6(o, saw_thickness, max_saw_width))
+        .enumerate()
+        .filter(|(i, o)| {
+            !panel.is_op_disabled(*i)
+                && op_needs_top_head_from_f6(o, saw_thickness, max_saw_width)
+        })
         .count();
-    let other_ops = panel.operations.len().saturating_sub(f6_top_only);
+    let active_ops = panel
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !panel.is_op_disabled(*i))
+        .count();
+    let other_ops = active_ops.saturating_sub(f6_top_only);
     f6_top_only > 0 && other_ops > 0
 }
 
@@ -991,7 +1001,11 @@ pub fn build_scx_passes(panel: &PanelProgram, opts: &ConvertOptions) -> Vec<ScxP
     let mut pass1_ghosts = Vec::new();
     let mut is_second_pass_op = Vec::with_capacity(panel.operations.len());
 
-    for op in &panel.operations {
+    for (idx, op) in panel.operations.iter().enumerate() {
+        if panel.is_op_disabled(idx) {
+            is_second_pass_op.push(false);
+            continue;
+        }
         if op_needs_top_head_from_f6(op, opts.saw_blade_thickness, opts.max_saw_groove_width) {
             pass1_ghosts.push(op.clone());
             is_second_pass_op.push(true);
@@ -1001,6 +1015,7 @@ pub fn build_scx_passes(panel: &PanelProgram, opts: &ConvertOptions) -> Vec<ScxP
         }
     }
     pass1_prog.operations = pass1_ops;
+    pass1_prog.disabled_ops.clear();
     recompute_panel_warnings(&mut pass1_prog, opts);
 
     let mut flipped_full = panel.clone();
@@ -1010,12 +1025,36 @@ pub fn build_scx_passes(panel: &PanelProgram, opts: &ConvertOptions) -> Vec<ScxP
 
     let mut pass2_ops = Vec::new();
     let mut pass2_ghosts = Vec::new();
-    for (op, &for_pass2) in flipped_full
+    for ((idx, op), &for_pass2) in flipped_full
         .operations
         .iter()
+        .enumerate()
         .zip(is_second_pass_op.iter())
     {
-        if for_pass2 || matches!(op, Operation::MillPocket { informative_only: true, .. }) {
+        if panel.is_op_disabled(idx) {
+            continue;
+        }
+        if for_pass2
+            || matches!(
+                op,
+                Operation::MillPocket {
+                    informative_only: true,
+                    ..
+                } | Operation::MillPocket {
+                    target: crate::model::OpTarget::Nesting,
+                    ..
+                } | Operation::ContourCut {
+                    target: crate::model::OpTarget::Auto | crate::model::OpTarget::Nesting,
+                    ..
+                } | Operation::VerticalDrill {
+                    target: crate::model::OpTarget::Nesting,
+                    ..
+                } | Operation::Groove {
+                    target: crate::model::OpTarget::Nesting,
+                    ..
+                }
+            )
+        {
             pass2_ops.push(op.clone());
         } else {
             pass2_ghosts.push(op.clone());
@@ -1024,6 +1063,7 @@ pub fn build_scx_passes(panel: &PanelProgram, opts: &ConvertOptions) -> Vec<ScxP
 
     let mut pass2_prog = flipped_full;
     pass2_prog.operations = pass2_ops;
+    pass2_prog.disabled_ops.clear();
     recompute_panel_warnings(&mut pass2_prog, opts);
 
     vec![
@@ -1066,6 +1106,8 @@ mod tests {
                     diameter: 35.0,
                     depth: 13.0,
                     is_through: false,
+                    target: Default::default(),
+                    mill_as_pocket: false,
                 },
                 Operation::VerticalDrill {
                     face: 5,
@@ -1074,11 +1116,14 @@ mod tests {
                     diameter: 5.0,
                     depth: 18.0,
                     is_through: true,
+                    target: Default::default(),
+                    mill_as_pocket: false,
                 },
             ],
             edges: EdgeBanding::default(),
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
         let opts = ConvertOptions::default();
         apply_panel_transform(&mut panel, None, PanelTransform::FlipUpsideDown, &opts);

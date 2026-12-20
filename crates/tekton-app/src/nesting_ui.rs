@@ -6960,7 +6960,7 @@ impl NestingUiState {
                                                 (None, "0°"),
                                                 (None, "90°"),
                                                 (None, "5°"),
-                                                (None, "Dowolny"),
+                                                (None, "360°"),
                                             ];
                                             ui.add_enabled_ui(enabled, |ui| {
                                                 if segmented(
@@ -8565,12 +8565,22 @@ impl NestingUiState {
                 }
 
                 if ui.input(|i| i.key_pressed(Key::R)) && !ptr_in_drawer {
-                    let (ntx, nty, nrot) = carry
-                        .collider
-                        .rotate_90_ccw_unconstrained(&carry.instance);
-                    carry
-                        .collider
-                        .apply_pose_to_instance(&mut carry.instance, ntx, nty, nrot);
+                    let rot_mode = NestRotationMode::from_ini_str(&cfg.nest_rotation_mode);
+                    let shift_down = ui.input(|i| i.modifiers.shift);
+                    if let Some(step_deg) = rot_mode.manual_rotate_step_deg(shift_down) {
+                        let (ntx, nty, nrot) = carry
+                            .collider
+                            .rotate_ccw_unconstrained(&carry.instance, step_deg);
+                        carry
+                            .collider
+                            .apply_pose_to_instance(&mut carry.instance, ntx, nty, nrot);
+                    } else {
+                        ui_kit::push_toast(
+                            ui.ctx(),
+                            ToastKind::Warning,
+                            "Obrót formatki zablokowany (ustawienie kąta w Zaawansowane: 0°)",
+                        );
+                    }
                 }
 
                 if let Some(sheet_ref) = self
@@ -8756,8 +8766,10 @@ impl NestingUiState {
                 }
             }
 
-            // Klawisz R obraca formatkę o +90° CCW (z Ctrl / w trybie ducha obraca zawsze swobodnie!)
+            // Klawisz R obraca formatkę o krok z szuflady Zaawansowane (0° = blokada, 90°, 5°, 360° = 15° / Shift+R = 1°)
             if ui.input(|i| i.key_pressed(Key::R)) && !ptr_in_drawer {
+                let rot_mode = NestRotationMode::from_ini_str(&cfg.nest_rotation_mode);
+                if let Some(step_deg) = rot_mode.manual_rotate_step_deg(shift_down) {
                 let target_idx = self
                     .active_drag
                     .as_ref()
@@ -8785,9 +8797,12 @@ impl NestingUiState {
                                 cfg.nest_kerf_mm,
                             ) {
                                 let rot_pose = if allow_ghost_rot {
-                                    Some(col.rotate_90_ccw_unconstrained(&sheet_mut.placed[t_idx]))
+                                    Some(col.rotate_ccw_unconstrained(
+                                        &sheet_mut.placed[t_idx],
+                                        step_deg,
+                                    ))
                                 } else {
-                                    col.try_rotate_90_ccw(&sheet_mut.placed[t_idx])
+                                    col.try_rotate_ccw(&sheet_mut.placed[t_idx], step_deg)
                                 };
                                 if let Some((ntx, nty, nrot)) = rot_pose {
                                     col.apply_pose_to_instance(
@@ -8818,11 +8833,21 @@ impl NestingUiState {
                         }
                     }
                     if rotated_ok {
-                        self.pending_undo_records.push(("obrót formatki o 90°".to_string(), pre_rot_snap));
+                        self.pending_undo_records.push((
+                            format!("obrót formatki o {}°", format_num(step_deg)),
+                            pre_rot_snap,
+                        ));
                         if self.active_drag.is_none() {
                             remnant_dirty_sheet = Some(self.active_sheet_idx);
                         }
                     }
+                }
+                } else if self.active_drag.is_some() || self.hovered_instance_idx.is_some() {
+                    ui_kit::push_toast(
+                        ui.ctx(),
+                        ToastKind::Warning,
+                        "Obrót formatki zablokowany (ustawienie kąta w Zaawansowane: 0°)",
+                    );
                 }
             }
 
@@ -8980,22 +9005,7 @@ impl NestingUiState {
                     } else {
                         base_tint
                     };
-                    if pts.len() == 4 {
-                        painter.add(Shape::convex_polygon(pts.clone(), fill_col, Stroke::NONE));
-                    } else {
-                        painter.add(Shape::closed_line(
-                            pts.clone(),
-                            Stroke::new(
-                                if ghost_drag_state == Some(true) { 4.2_f32 } else { 3.2_f32 },
-                                Color32::from_rgba_unmultiplied(
-                                    fill_col.r(),
-                                    fill_col.g(),
-                                    fill_col.b(),
-                                    if ghost_drag_state == Some(true) { 120 } else { 38 },
-                                ),
-                            ),
-                        ));
-                    }
+                    crate::viewport::draw_filled_concave_poly(&painter, &pts, fill_col);
                 }
 
                 // Warstwy wewnętrzne (ukryte w trybie Rozkrój CIX)
@@ -9192,14 +9202,7 @@ impl NestingUiState {
                             26,
                         )
                     };
-                    if pts.len() == 4 {
-                        painter.add(Shape::convex_polygon(pts.clone(), fill_col, Stroke::NONE));
-                    } else {
-                        painter.add(Shape::closed_line(
-                            pts.clone(),
-                            Stroke::new(if is_red { 4.2_f32 } else { 3.0_f32 }, fill_col),
-                        ));
-                    }
+                    crate::viewport::draw_filled_concave_poly(&painter, &pts, fill_col);
                     let dash_col = if is_red {
                         Color32::from_rgb(255, 76, 76)
                     } else {
@@ -10096,13 +10099,9 @@ fn paint_kafelek_d_preview(
         )
     };
 
-    // Wypełnienie kształtu (wielokąt wypukły lub triangulacja wachlarzowa od środka ciężkości)
+    // Wypełnienie kształtu (wielokąt wypukły lub wklęsły — triangulacja ear-clipping)
     if screen_pts.len() >= 3 {
-        painter.add(Shape::convex_polygon(
-            screen_pts.clone(),
-            fill_col,
-            Stroke::NONE,
-        ));
+        crate::viewport::draw_filled_concave_poly(painter, &screen_pts, fill_col);
     }
 
     // Strzałka usłojenia w kolorze tła kafelka — wygląda jak wycięcie w podglądzie kształtu

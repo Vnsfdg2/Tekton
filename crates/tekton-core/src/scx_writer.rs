@@ -159,17 +159,33 @@ pub fn render_scx_xml_full(
     out.push_str("        </Outline>\r\n");
     out.push_str("        <Innerlines />\r\n");
 
-    // <Machines> (operacje `informative_only` są pomijane — nie trafiają do obróbek Type="3")
+    // <Machines> (operacje pominięte dla Wiertarki: `MillPocket` z `informative_only`/`Nesting`,
+    // `ContourCut` w `Auto`/`Nesting`, oraz jawnie ustawione `OpTarget::Nesting`)
+    let skip_in_scx = |op: &Operation| -> bool {
+        match op {
+            Operation::MillPocket {
+                informative_only,
+                target,
+                ..
+            } => *informative_only || *target == crate::model::OpTarget::Nesting,
+            Operation::ContourCut { target, .. } => *target != crate::model::OpTarget::DrillScx,
+            Operation::VerticalDrill { target, .. } | Operation::Groove { target, .. } => {
+                *target == crate::model::OpTarget::Nesting
+            }
+            _ => false,
+        }
+    };
     let has_active_machines = panel
         .operations
         .iter()
-        .any(|op| !matches!(op, Operation::MillPocket { informative_only: true, .. }));
+        .enumerate()
+        .any(|(idx, op)| !panel.is_op_disabled(idx) && !skip_in_scx(op));
     if !has_active_machines {
         out.push_str("        <Machines />\r\n");
     } else {
         out.push_str("        <Machines>\r\n");
-        for op in &panel.operations {
-            if matches!(op, Operation::MillPocket { informative_only: true, .. }) {
+        for (idx, op) in panel.operations.iter().enumerate() {
+            if panel.is_op_disabled(idx) || skip_in_scx(op) {
                 continue;
             }
             match op {
@@ -197,16 +213,28 @@ pub fn render_scx_xml_full(
                     y,
                     diameter,
                     depth,
+                    mill_as_pocket,
                     ..
                 } => {
-                    out.push_str(&format!(
-                        "          <Machining Type=\"2\" IsGenCode=\"2\" Face=\"{}\" X=\"{}\" Y=\"{}\" Diameter=\"{}\" Depth=\"{}\" />\r\n",
-                        face,
-                        fmt_num(*x),
-                        fmt_num(*y),
-                        fmt_num(*diameter),
-                        fmt_num(*depth),
-                    ));
+                    if *mill_as_pocket {
+                        let r = *diameter * 0.5;
+                        let loop_pts = vec![
+                            Point2::with_bulge(*x, *y - r, std::f64::consts::FRAC_PI_8.tan()),
+                            Point2::with_bulge(*x + r, *y, std::f64::consts::FRAC_PI_8.tan()),
+                            Point2::with_bulge(*x, *y + r, std::f64::consts::FRAC_PI_8.tan()),
+                            Point2::with_bulge(*x - r, *y, std::f64::consts::FRAC_PI_8.tan()),
+                        ];
+                        write_type3_closed_pocket(&mut out, *face, *depth, &loop_pts);
+                    } else {
+                        out.push_str(&format!(
+                            "          <Machining Type=\"2\" IsGenCode=\"2\" Face=\"{}\" X=\"{}\" Y=\"{}\" Diameter=\"{}\" Depth=\"{}\" />\r\n",
+                            face,
+                            fmt_num(*x),
+                            fmt_num(*y),
+                            fmt_num(*diameter),
+                            fmt_num(*depth),
+                        ));
+                    }
                 }
                 Operation::LamelloP14 {
                     face,
@@ -575,10 +603,12 @@ mod tests {
                 contour: vec![],
                 mill_config: MillPathConfig::default(),
                 informative_only: true,
+                target: Default::default(),
             }],
             edges: EdgeBanding::default(),
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
 
         let xml = render_scx_xml(&panel);
@@ -599,5 +629,75 @@ mod tests {
             point_cnt >= 36,
             "Kontur <Outline> powinien zawierać pętlę otworu połączoną szczeliną (punktów: {point_cnt})"
         );
+    }
+
+    #[test]
+    fn op_target_controls_scx_emission_for_contour_cut_and_holes() {
+        use crate::model::OpTarget;
+
+        let make_panel = |ops| PanelProgram {
+            id: "OT1".into(),
+            name: "OP_TARGET".into(),
+            length: 400.0,
+            width: 300.0,
+            thickness: 18.0,
+            material: None,
+            grain: GrainDirection::None,
+            outline: vec![
+                Point2::new(400.0, 300.0),
+                Point2::new(0.0, 300.0),
+                Point2::new(0.0, 0.0),
+                Point2::new(400.0, 0.0),
+            ],
+            operations: ops,
+            edges: EdgeBanding::default(),
+            warnings: vec![],
+            flipped_top_bottom: false,
+            disabled_ops: Default::default(),
+        };
+
+        let cut_auto = make_panel(vec![Operation::ContourCut {
+            chain: vec![Point2::new(0.0, 40.0), Point2::new(40.0, 0.0)],
+            entry_edge_face: 4,
+            exit_edge_face: 1,
+            scrap_poly: vec![],
+            mill_config: MillPathConfig::default(),
+            target: OpTarget::Auto,
+        }]);
+        assert!(!render_scx_xml(&cut_auto).contains("Type=\"3\""));
+
+        let cut_drill = make_panel(vec![Operation::ContourCut {
+            chain: vec![Point2::new(0.0, 40.0), Point2::new(40.0, 0.0)],
+            entry_edge_face: 4,
+            exit_edge_face: 1,
+            scrap_poly: vec![],
+            mill_config: MillPathConfig::default(),
+            target: OpTarget::DrillScx,
+        }]);
+        assert!(render_scx_xml(&cut_drill).contains("Type=\"3\""));
+
+        let hole_nest = make_panel(vec![Operation::VerticalDrill {
+            face: 5,
+            x: 100.0,
+            y: 100.0,
+            diameter: 8.0,
+            depth: 18.0,
+            is_through: true,
+            target: OpTarget::Nesting,
+            mill_as_pocket: false,
+        }]);
+        assert!(render_scx_xml(&hole_nest).contains("<Machines />"));
+
+        let hole_milled = make_panel(vec![Operation::VerticalDrill {
+            face: 5,
+            x: 100.0,
+            y: 100.0,
+            diameter: 35.0,
+            depth: 18.0,
+            is_through: true,
+            target: OpTarget::DrillScx,
+            mill_as_pocket: true,
+        }]);
+        assert!(render_scx_xml(&hole_milled).contains("Type=\"3\""));
     }
 }

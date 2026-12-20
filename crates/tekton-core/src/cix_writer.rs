@@ -186,6 +186,8 @@ pub struct CixInnerCutoutOp {
 pub enum CixRefGeom {
     Circle { cx: f64, cy: f64, radius: f64 },
     ClosedPolyline { points: Vec<[f64; 2]> },
+    /// Otwarta linia podglądu (np. podcięcie `ContourCut` przełączone na Wiertarkę) — tylko `GEO`, bez `ROUTG`.
+    OpenPolyline { points: Vec<[f64; 2]> },
 }
 
 #[derive(Debug, Clone)]
@@ -426,9 +428,11 @@ pub fn extract_sheet_cix_ops(
                         Some(dp) if dp < thickness_mm - 0.1 => (false, dp),
                         _ => (true, 0.0),
                     };
+                    let marked_for_nesting = entity_matches_nesting_cutout_bbox(part, ent);
+                    let drill_in_nesting = vertical_only || marked_for_nesting;
                     if through && dia > 14.05 {
                         // Przelotowe otwory > Ø14 mm w nestingu frezujemy frezem rozkrojowym zamiast wiercić puszkowo.
-                        if vertical_only && !transformed.is_dashed() {
+                        if drill_in_nesting && !transformed.is_dashed() {
                             let verts = make_circle_dxf_vertices(cx, cy, radius);
                             let poly = tessellate_dxf_polyline(&verts, 6.0);
                             if poly.len() >= 3 {
@@ -446,7 +450,7 @@ pub fn extract_sheet_cix_ops(
                         }
                         continue;
                     }
-                    if opts.export_drills && vertical_only {
+                    if opts.export_drills && drill_in_nesting {
                         if let Some(drill) = find_drill_for_dia(&opts.drills, dia) {
                             summary.drills.push(CixDrillOp {
                                 op_id: format_drill_op_id(dia, depth_mm, through),
@@ -473,6 +477,44 @@ pub fn extract_sheet_cix_ops(
                         // zapisujemy wyłącznie czystą geometrię GEO bez operacji B_GEO
                         summary.ref_geoms.push(CixRefGeom::Circle { cx, cy, radius });
                     }
+                }
+                continue;
+            }
+
+            // C) Otwarte linie podglądu dla `ContourCut` przypisanych na Wiertarkę (`FREZOWANIE_WIERTARKA`) — sama geometria GEO bez ROUTG
+            if is_layer_prefix(layer, crate::dxf_writer::LAYER_FREZOWANIE_WIERTARKA) {
+                if let DxfEntity::OpenPolyline { vertices, .. } = &transformed {
+                    let pts = tessellate_dxf_polyline(vertices, 6.0);
+                    if pts.len() >= 2 {
+                        summary.ref_geoms.push(CixRefGeom::OpenPolyline { points: pts });
+                    }
+                }
+                continue;
+            }
+
+            // D) Operacje dezaktywowane (`DEZAKTYWOWANE`) — wyłącznie geometria pomocnicza GEO (bez B_GEO / ROUTG / ostrzeżeń)
+            if is_layer_prefix(layer, crate::dxf_writer::LAYER_DEZAKTYWOWANE) {
+                match &transformed {
+                    DxfEntity::Circle { cx, cy, radius, .. } if *radius > 0.05 => {
+                        summary.ref_geoms.push(CixRefGeom::Circle {
+                            cx: *cx,
+                            cy: *cy,
+                            radius: *radius,
+                        });
+                    }
+                    DxfEntity::ClosedPolyline { vertices, .. } => {
+                        let pts = tessellate_dxf_polyline(vertices, 6.0);
+                        if pts.len() >= 3 {
+                            summary.ref_geoms.push(CixRefGeom::ClosedPolyline { points: pts });
+                        }
+                    }
+                    DxfEntity::OpenPolyline { vertices, .. } => {
+                        let pts = tessellate_dxf_polyline(vertices, 6.0);
+                        if pts.len() >= 2 {
+                            summary.ref_geoms.push(CixRefGeom::OpenPolyline { points: pts });
+                        }
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -831,6 +873,9 @@ pub fn render_sheet_cix(
                     closed.push(first);
                 }
                 write_polyline_path(&mut out, &closed);
+            }
+            CixRefGeom::OpenPolyline { points } => {
+                write_polyline_path(&mut out, points);
             }
         }
         write_endpath(&mut out);
@@ -1511,5 +1556,122 @@ mod tests {
         assert!(pos_inner < pos_outer, "Wycięcia wewnętrzne muszą iść przed rozkrojem zewnętrznym");
         assert!(cix.contains("PARAM,NAME=ID,VALUE=\"FI20_FREZ\""));
         assert!(cix.contains("PARAM,NAME=ID,VALUE=\"FI60_FREZ\""));
+    }
+
+    #[test]
+    fn frezowanie_wiertarka_open_polyline_exports_as_ref_geom_only() {
+        let mut p = make_rect_part(
+            1,
+            "CC_DRILL",
+            400.0,
+            300.0,
+            vec![DxfEntity::OpenPolyline {
+                layer: "FREZOWANIE_WIERTARKA".to_string(),
+                color_aci: Some(30),
+                linetype: None,
+                vertices: vec![DxfVertex::plain(0.0, 50.0), DxfVertex::plain(50.0, 0.0)],
+            }],
+        );
+        p.route = Some(MachiningRoute::DrillMachine);
+        let inputs = vec![p];
+        let sheet = NestedSheet {
+            sheet_index: 0,
+            material_group: "18mm".to_string(),
+            sheet_length: 1200.0,
+            sheet_width: 500.0,
+            trim_mm: 10.0,
+            placed: vec![place_rect(1, "CC_DRILL", 10.0, 10.0, 400.0, 300.0)],
+            used_area_mm2: 0.0,
+            utilization_pct: 0.0,
+            waste_m2: 0.0,
+            paired_instances: 0,
+            frame_nested_instances: 0,
+            mirrored_instances: 0,
+            stock_sheet_id: None,
+            stock_sheet_name: None,
+            sheet_contour: None,
+            remnants: Vec::new(),
+        };
+        let app_cfg = AppConfig::default();
+        let planner_cfg = CixPlannerConfig::from_app_config(&app_cfg);
+        let plan = plan_sheet_cix_cut(&sheet, &inputs, &planner_cfg, &SheetCutOverrides::default());
+        let opts = CixExportOptions::from_app_config(&app_cfg);
+        let (_cix, summary) = render_sheet_cix(&sheet, &inputs, &plan, &opts);
+        assert!(summary.inner_cutouts.is_empty());
+        assert!(summary
+            .ref_geoms
+            .iter()
+            .any(|g| matches!(g, CixRefGeom::OpenPolyline { points } if points.len() == 2)));
+    }
+
+    #[test]
+    fn dezaktywowane_layer_exports_only_ref_geoms_without_ops() {
+        let mut p = make_rect_part(
+            1,
+            "DIS_PART",
+            400.0,
+            300.0,
+            vec![
+                DxfEntity::Circle {
+                    layer: crate::dxf_writer::LAYER_DEZAKTYWOWANE.to_string(),
+                    color_aci: Some(8),
+                    linetype: Some("DASHED"),
+                    cx: 100.0,
+                    cy: 100.0,
+                    radius: 17.5,
+                },
+                DxfEntity::ClosedPolyline {
+                    layer: crate::dxf_writer::LAYER_DEZAKTYWOWANE.to_string(),
+                    color_aci: Some(8),
+                    linetype: Some("DASHED"),
+                    vertices: vec![
+                        DxfVertex::plain(40.0, 40.0),
+                        DxfVertex::plain(140.0, 40.0),
+                        DxfVertex::plain(140.0, 60.0),
+                        DxfVertex::plain(40.0, 60.0),
+                    ],
+                },
+                DxfEntity::OpenPolyline {
+                    layer: crate::dxf_writer::LAYER_DEZAKTYWOWANE.to_string(),
+                    color_aci: Some(8),
+                    linetype: Some("DASHED"),
+                    vertices: vec![DxfVertex::plain(0.0, 50.0), DxfVertex::plain(50.0, 0.0)],
+                },
+            ],
+        );
+        p.route = Some(MachiningRoute::NestingDrill);
+        let inputs = vec![p];
+        let sheet = NestedSheet {
+            sheet_index: 0,
+            material_group: "18mm".to_string(),
+            sheet_length: 1200.0,
+            sheet_width: 500.0,
+            trim_mm: 10.0,
+            placed: vec![place_rect(1, "DIS_PART", 10.0, 10.0, 400.0, 300.0)],
+            used_area_mm2: 0.0,
+            utilization_pct: 0.0,
+            waste_m2: 0.0,
+            paired_instances: 0,
+            frame_nested_instances: 0,
+            mirrored_instances: 0,
+            stock_sheet_id: None,
+            stock_sheet_name: None,
+            sheet_contour: None,
+            remnants: Vec::new(),
+        };
+        let app_cfg = AppConfig::default();
+        let planner_cfg = CixPlannerConfig::from_app_config(&app_cfg);
+        let plan = plan_sheet_cix_cut(&sheet, &inputs, &planner_cfg, &SheetCutOverrides::default());
+        let opts = CixExportOptions::from_app_config(&app_cfg);
+        let (_cix, summary) = render_sheet_cix(&sheet, &inputs, &plan, &opts);
+
+        assert!(summary.drills.is_empty(), "DEZAKTYWOWANE nie tworzy B_GEO");
+        assert!(summary.grooves.is_empty(), "DEZAKTYWOWANE nie tworzy rowków");
+        assert!(summary.inner_cutouts.is_empty(), "DEZAKTYWOWANE nie tworzy ROUTG wewnętrznych");
+        assert!(summary.warnings.is_empty(), "DEZAKTYWOWANE nie generuje ostrzeżeń o brakujących wiertłach");
+        assert_eq!(summary.ref_geoms.len(), 3, "Wszystkie 3 geometrie mają zostać jako GEO");
+        assert!(summary.ref_geoms.iter().any(|g| matches!(g, CixRefGeom::Circle { .. })));
+        assert!(summary.ref_geoms.iter().any(|g| matches!(g, CixRefGeom::ClosedPolyline { .. })));
+        assert!(summary.ref_geoms.iter().any(|g| matches!(g, CixRefGeom::OpenPolyline { .. })));
     }
 }

@@ -64,6 +64,7 @@ impl Default for SavedPartState {
             edges: Default::default(),
             warnings: Vec::new(),
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
         Self {
             source_path: None,
@@ -567,6 +568,27 @@ impl StepFileFingerprint {
 }
 
 /// Zapisany stan operacji wykonywanych w trybie Formatka (`PartsCsv`) dla jednej formatki.
+/// Zapisane w `.tek-part` nadpisania pojedynczej operacji (tryb `AUTO/NESTING/WIERTARKA`, `OTWORY`, `DEZAKTYWUJ`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SavedOpOverride {
+    pub op_idx: usize,
+    pub target: crate::model::OpTarget,
+    pub mill_as_pocket: bool,
+    pub disabled: bool,
+}
+
+impl Default for SavedOpOverride {
+    fn default() -> Self {
+        Self {
+            op_idx: 0,
+            target: crate::model::OpTarget::Auto,
+            mill_as_pocket: false,
+            disabled: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedFormatkaPart {
@@ -588,6 +610,8 @@ pub struct SavedFormatkaPart {
     pub edge_order_override: Option<EdgeBandOrder>,
     pub csv_enrichment: StepCsvEnrichment,
     pub material: Option<String>,
+    #[serde(default)]
+    pub op_overrides: Vec<SavedOpOverride>,
 }
 
 impl Default for SavedFormatkaPart {
@@ -610,6 +634,7 @@ impl Default for SavedFormatkaPart {
             edge_order_override: None,
             csv_enrichment: StepCsvEnrichment::default(),
             material: None,
+            op_overrides: Vec::new(),
         }
     }
 }
@@ -650,6 +675,21 @@ impl SavedFormatkaPart {
             })
             .map(str::to_string);
 
+        let mut op_overrides = Vec::new();
+        for (op_idx, op) in panel.program.operations.iter().enumerate() {
+            let target = op.op_target();
+            let mill_as_pocket = op.is_hole_milled();
+            let disabled = panel.program.is_op_disabled(op_idx);
+            if target != crate::model::OpTarget::Auto || mill_as_pocket || disabled {
+                op_overrides.push(SavedOpOverride {
+                    op_idx,
+                    target,
+                    mill_as_pocket,
+                    disabled,
+                });
+            }
+        }
+
         Self {
             source_filename,
             step_fingerprint,
@@ -668,6 +708,7 @@ impl SavedFormatkaPart {
             edge_order_override: panel.edge_order_override,
             csv_enrichment: panel.csv_enrichment.clone(),
             material,
+            op_overrides,
         }
     }
 
@@ -732,6 +773,27 @@ impl SavedFormatkaPart {
         panel.surface_face = self.surface_face;
         panel.edge_order_override = self.edge_order_override;
         panel.csv_enrichment = self.csv_enrichment.clone();
+        panel.program.disabled_ops.clear();
+        panel.dxf_program.disabled_ops.clear();
+        for ov in &self.op_overrides {
+            if let Some(op) = panel.program.operations.get_mut(ov.op_idx) {
+                op.set_op_target(ov.target);
+                if let crate::model::Operation::VerticalDrill { mill_as_pocket, .. } = op {
+                    *mill_as_pocket = ov.mill_as_pocket;
+                }
+            }
+            if let Some(d_op) = panel.dxf_program.operations.get_mut(ov.op_idx) {
+                d_op.set_op_target(ov.target);
+                if let crate::model::Operation::VerticalDrill { mill_as_pocket, .. } = d_op {
+                    *mill_as_pocket = ov.mill_as_pocket;
+                }
+            }
+            if ov.disabled && ov.op_idx < panel.program.operations.len() {
+                panel.program.set_op_disabled(ov.op_idx, true);
+                panel.dxf_program.set_op_disabled(ov.op_idx, true);
+            }
+        }
+
         if let Some(ref mat) = self.material {
             if !mat.trim().is_empty() {
                 panel.program.material = Some(mat.clone());
@@ -851,6 +913,19 @@ pub fn hash_formatka_state(panels: &[LoadedStepPanel]) -> u64 {
         }
         p.manual_skip.hash(&mut h);
         p.route_override.hash(&mut h);
+        p.program.disabled_ops.len().hash(&mut h);
+        for &di in &p.program.disabled_ops {
+            di.hash(&mut h);
+        }
+        for (oi, op) in p.program.operations.iter().enumerate() {
+            let t = op.op_target();
+            let m = op.is_hole_milled();
+            if t != crate::model::OpTarget::Auto || m {
+                oi.hash(&mut h);
+                (t as u8).hash(&mut h);
+                m.hash(&mut h);
+            }
+        }
         p.edge_allowances.len().hash(&mut h);
         for a in &p.edge_allowances {
             a.seg_idx.hash(&mut h);
@@ -934,6 +1009,8 @@ mod tests {
             diameter: 5.0,
             depth: 12.0,
             is_through: false,
+            target: Default::default(),
+            mill_as_pocket: false,
         });
         part.edge_allowances.push(EdgeAllowance {
             seg_idx: Some(1),
@@ -1105,5 +1182,64 @@ mod tests {
         assert_eq!(PathBuf::from(&loaded.active_folder_path), dir_b);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tek_part_roundtrips_op_overrides_and_disabled_ops() {
+        let mut loaded = SavedPartState::default().into_loaded();
+        loaded.file_stem = "OP_OV".to_string();
+        let op = Operation::VerticalDrill {
+            face: 5,
+            x: 100.0,
+            y: 100.0,
+            diameter: 35.0,
+            depth: 18.0,
+            is_through: true,
+            target: crate::model::OpTarget::Auto,
+            mill_as_pocket: false,
+        };
+        loaded.program.operations.push(op.clone());
+        loaded.dxf_program.operations.push(op);
+
+        let h_before = hash_formatka_state(&[loaded.clone()]);
+        loaded.program.set_op_disabled(0, true);
+        loaded.dxf_program.set_op_disabled(0, true);
+        loaded.program.operations[0].set_op_target(crate::model::OpTarget::Nesting);
+        loaded.dxf_program.operations[0].set_op_target(crate::model::OpTarget::Nesting);
+        if let Operation::VerticalDrill { mill_as_pocket, .. } = &mut loaded.program.operations[0] {
+            *mill_as_pocket = true;
+        }
+        let h_after = hash_formatka_state(&[loaded.clone()]);
+        assert_ne!(h_before, h_after, "Hash powinien wykryć zmianę op_overrides / disabled_ops");
+
+        let saved = SavedFormatkaPart::from_loaded(&loaded);
+        assert_eq!(saved.op_overrides.len(), 1);
+        assert!(saved.op_overrides[0].disabled);
+        assert_eq!(saved.op_overrides[0].target, crate::model::OpTarget::Nesting);
+        assert!(saved.op_overrides[0].mill_as_pocket);
+
+        let json = serde_json::to_string(&saved).expect("serialize");
+        let back: SavedFormatkaPart = serde_json::from_str(&json).expect("deserialize");
+
+        let mut fresh = SavedPartState::default().into_loaded();
+        let op2 = Operation::VerticalDrill {
+            face: 5,
+            x: 100.0,
+            y: 100.0,
+            diameter: 35.0,
+            depth: 18.0,
+            is_through: true,
+            target: crate::model::OpTarget::Auto,
+            mill_as_pocket: false,
+        };
+        fresh.program.operations.push(op2.clone());
+        fresh.dxf_program.operations.push(op2);
+        back.apply_to_loaded(&mut fresh, &ConvertOptions::default());
+
+        assert!(fresh.program.is_op_disabled(0));
+        assert!(fresh.dxf_program.is_op_disabled(0));
+        assert_eq!(fresh.program.operations[0].op_target(), crate::model::OpTarget::Nesting);
+        assert!(fresh.program.operations[0].is_hole_milled());
+        assert!(fresh.dxf_program.operations[0].is_hole_milled());
     }
 }

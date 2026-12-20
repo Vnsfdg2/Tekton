@@ -21,7 +21,22 @@ pub enum PairingFilter {
     CsvOnly,
 }
 
+#[derive(Clone)]
+pub struct PairingCsvEntry {
+    pub filename: String,
+    pub source_doc: CsvTableDocument,
+    pub column_map: CsvColumnMap,
+    pub report: StepCsvPairingReport,
+    pub source_csv_path: Option<PathBuf>,
+    pub client_input: String,
+    pub order_input: String,
+    pub fallback_material_input: String,
+}
+
 pub struct PairingModalState {
+    pub entries: Vec<PairingCsvEntry>,
+    pub active_entry_idx: usize,
+    pub unmatched_step_count: usize,
     pub source_doc: CsvTableDocument,
     pub column_map: CsvColumnMap,
     pub report: StepCsvPairingReport,
@@ -35,27 +50,83 @@ pub struct PairingModalState {
 }
 
 impl PairingModalState {
+    pub fn from_entries(
+        entries: Vec<PairingCsvEntry>,
+        unmatched_step_count: usize,
+    ) -> Self {
+        let first = entries.first().cloned().expect("entries non-empty");
+        let show_mapper = entries
+            .iter()
+            .any(|e| e.column_map.needs_manual_mapping());
+        Self {
+            entries,
+            active_entry_idx: 0,
+            unmatched_step_count,
+            source_doc: first.source_doc,
+            column_map: first.column_map,
+            report: first.report,
+            source_csv_path: first.source_csv_path,
+            filter: PairingFilter::All,
+            show_mapper,
+            client_input: first.client_input,
+            order_input: first.order_input,
+            fallback_material_input: first.fallback_material_input,
+            export_status: None,
+        }
+    }
+
     pub fn new(
         source_doc: CsvTableDocument,
         report: StepCsvPairingReport,
         source_csv_path: Option<PathBuf>,
     ) -> Self {
-        let column_map = report.column_map.clone();
-        let show_mapper = column_map.needs_manual_mapping();
-        let client_input = report.detected_client.clone();
-        let order_input = report.detected_order.clone();
-        Self {
+        let filename = source_csv_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| report.csv_filename.clone());
+        let entry = PairingCsvEntry {
+            filename,
+            column_map: report.column_map.clone(),
+            client_input: report.detected_client.clone(),
+            order_input: report.detected_order.clone(),
+            fallback_material_input: String::new(),
             source_doc,
-            column_map,
             report,
             source_csv_path,
-            filter: PairingFilter::All,
-            show_mapper,
-            client_input,
-            order_input,
-            fallback_material_input: String::new(),
-            export_status: None,
+        };
+        Self::from_entries(vec![entry], 0)
+    }
+
+    pub fn sync_active_to_entries(&mut self) {
+        if let Some(slot) = self.entries.get_mut(self.active_entry_idx) {
+            slot.source_doc = self.source_doc.clone();
+            slot.column_map = self.column_map.clone();
+            slot.report = self.report.clone();
+            slot.source_csv_path = self.source_csv_path.clone();
+            slot.client_input = self.client_input.clone();
+            slot.order_input = self.order_input.clone();
+            slot.fallback_material_input = self.fallback_material_input.clone();
         }
+    }
+
+    pub fn switch_entry(&mut self, next_idx: usize) {
+        if next_idx >= self.entries.len() || next_idx == self.active_entry_idx {
+            return;
+        }
+        self.sync_active_to_entries();
+        let e = self.entries[next_idx].clone();
+        self.active_entry_idx = next_idx;
+        self.source_doc = e.source_doc;
+        self.column_map = e.column_map;
+        self.report = e.report;
+        self.source_csv_path = e.source_csv_path;
+        self.client_input = e.client_input;
+        self.order_input = e.order_input;
+        self.fallback_material_input = e.fallback_material_input;
+        self.show_mapper = self.column_map.needs_manual_mapping();
+        self.export_status = None;
     }
 }
 
@@ -147,6 +218,7 @@ pub fn draw_pairing_modal(
     let mut select_panel: Option<usize> = None;
     let mut toggle_override_row: Option<usize> = None;
     let mut recompute_requested = false;
+    let mut switch_tab: Option<usize> = None;
 
     let total_cnt = state.report.rows.len();
     let ok_cnt = state.report.ok_count;
@@ -168,6 +240,45 @@ pub fn draw_pairing_modal(
         "Parowanie STEP ↔ CSV → Standard Tekton",
         760.0,
         |ui| {
+            if state.entries.len() > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (ei, entry) in state.entries.iter().enumerate() {
+                        let active = ei == state.active_entry_idx;
+                        let matched_n = if active {
+                            state.report.rows.iter().filter(|r| r.panel_idx.is_some()).count()
+                        } else {
+                            entry.report.rows.iter().filter(|r| r.panel_idx.is_some()).count()
+                        };
+                        let total_r = entry.source_doc.rows.len();
+                        let lbl = format!("{} ({matched_n}/{total_r})", entry.filename);
+                        let id_str = format!("dlg_pair_tab_{ei}");
+                        if btn(
+                            ui,
+                            BtnSpec::new(&id_str, &lbl)
+                                .icon(Icon::Csv)
+                                .active(active)
+                                .height(22.0),
+                        )
+                        .clicked()
+                        {
+                            switch_tab = Some(ei);
+                        }
+                    }
+                    if state.unmatched_step_count > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "· Poza CSV: {} STEP",
+                                state.unmatched_step_count
+                            ))
+                            .size(FS_SM)
+                            .color(WARN),
+                        );
+                    }
+                });
+                ui.add_space(5.0);
+            }
+
             // 1. Pasek źródła CSV + przycisk przełączania mapowania kolumn
             ui.horizontal(|ui| {
                 ui.label(RichText::new("ŹRÓDŁO CSV").size(FS_SM).color(TX_3));
@@ -748,6 +859,10 @@ pub fn draw_pairing_modal(
             });
         },
     );
+
+    if let Some(ei) = switch_tab {
+        state.switch_entry(ei);
+    }
 
     if let Some(r_idx) = toggle_override_row {
         if let Some(row) = state.report.rows.get_mut(r_idx) {

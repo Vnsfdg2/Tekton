@@ -237,6 +237,7 @@ pub fn detect_panel_program_raw(
                         diameter,
                         depth,
                         is_through,
+                        ..
                     } = *d
                     {
                         if is_hole_in_edge_lamello_zone(
@@ -276,6 +277,8 @@ pub fn detect_panel_program_raw(
                         diameter: hdia,
                         depth: final_depth,
                         is_through,
+                        target: Default::default(),
+                        mill_as_pocket: false,
                     });
                 }
             }
@@ -307,6 +310,7 @@ pub fn detect_panel_program_raw(
         edges: step_edges,
         warnings: Vec::new(),
         flipped_top_bottom: flipped,
+        disabled_ops: Default::default(),
     };
 
     crate::transforms::recompute_panel_warnings(&mut prog, opts);
@@ -436,6 +440,7 @@ fn detect_large_circular_holes(
             contour,
             mill_config: MillPathConfig::with_lead(lead_ext_mm),
             informative_only: false,
+            target: Default::default(),
         });
     }
 
@@ -1008,6 +1013,7 @@ fn detect_planar_grooves_and_pockets(
                             is_rabbet,
                             prefer_saw,
                             mill_config: MillPathConfig::with_lead(opts.mill_lead_ext_mm),
+                            target: Default::default(),
                         });
                         continue;
                     }
@@ -1024,6 +1030,7 @@ fn detect_planar_grooves_and_pockets(
             contour: lp.points.clone(),
             mill_config: MillPathConfig::with_lead(opts.mill_lead_ext_mm),
             informative_only: false,
+            target: Default::default(),
         });
     }
 
@@ -1097,6 +1104,7 @@ fn detect_through_cutouts(
             contour: tlp.points.clone(),
             mill_config: MillPathConfig::with_lead(lead_ext_mm),
             informative_only: false,
+            target: Default::default(),
         });
     }
 
@@ -1610,6 +1618,8 @@ fn classify_vertical_hole(
             diameter: dia,
             depth: thickness,
             is_through: true,
+            target: Default::default(),
+            mill_as_pocket: false,
         });
     }
 
@@ -1633,6 +1643,8 @@ fn classify_vertical_hole(
         diameter: dia,
         depth,
         is_through: false,
+        target: Default::default(),
+        mill_as_pocket: false,
     })
 }
 

@@ -535,6 +535,7 @@ pub enum PairingRowStatus {
 }
 
 /// Lekkie wejście panelu STEP przekazywane do silnika parowania.
+#[derive(Clone, Copy)]
 pub struct StepPanelInput<'a> {
     pub panel_idx: usize,
     pub file_stem: &'a str,
@@ -710,10 +711,20 @@ impl CsvColumnMap {
 }
 
 fn norm_header(s: &str) -> String {
-    s.trim()
+    let mut base = s
+        .trim()
         .trim_start_matches('\u{feff}')
-        .to_lowercase()
-        .replace('ł', "l")
+        .to_lowercase();
+    if let Some(b_start) = base.find('[') {
+        if let Some(b_end) = base[b_start..].find(']') {
+            base = format!(
+                "{}{}",
+                base[..b_start].trim(),
+                base[b_start + b_end + 1..].trim()
+            );
+        }
+    }
+    base.replace('ł', "l")
         .replace('ó', "o")
         .replace('ś', "s")
         .replace('ć', "c")
@@ -722,6 +733,8 @@ fn norm_header(s: &str) -> String {
         .replace('ż', "z")
         .replace('ą', "a")
         .replace('ę', "e")
+        .trim()
+        .to_string()
 }
 
 fn detect_csv_columns(doc: &CsvTableDocument) -> CsvColumnMap {
@@ -758,8 +771,17 @@ fn detect_csv_columns(doc: &CsvTableDocument) -> CsvColumnMap {
         CsvSchemaKind::Generic
     };
 
-    let col_code = find_exact(&["kod", "code", "id", "nr_szafki"])
-        .or_else(|| (is_erp && doc.headers.len() >= 25).then_some(24));
+    let col_code = find_exact(&[
+        "kod",
+        "code",
+        "id",
+        "nr_szafki",
+        "panelcode",
+        "panel_code",
+        "kod formatki",
+        "kod_formatki",
+    ])
+    .or_else(|| (is_erp && doc.headers.len() >= 25).then_some(24));
     let col_file = find_exact(&["nazwa_pliku", "plik", "file", "filename"])
         .or_else(|| (is_erp && doc.headers.len() >= 28).then_some(27));
     let col_room = find_exact(&["pomieszczenie", "pokoj", "room", "strefa"]);
@@ -768,6 +790,7 @@ fn detect_csv_columns(doc: &CsvTableDocument) -> CsvColumnMap {
         "faktyczny_material",
         "material",
         "dekor",
+        "decor",
         "kolor",
     ])
     .or_else(|| (is_erp && doc.headers.len() >= 24).then_some(23));
@@ -791,13 +814,37 @@ fn detect_csv_columns(doc: &CsvTableDocument) -> CsvColumnMap {
         .or_else(|| (is_erp && doc.headers.len() >= 4).then_some(2));
     let col_qty = find_exact(&["ilosc", "szt", "szt.", "qty", "quantity"])
         .or_else(|| (is_erp && doc.headers.len() >= 5).then_some(4));
-    let col_desc = find_exact(&["opis", "nazwa", "name", "formatka", "element"])
-        .or_else(|| (is_erp && doc.headers.len() >= 6).then_some(5));
-    let col_cabinet = find_exact(&["numer szafki", "nr szafki", "nr_szafki", "szafka", "modul"]);
+    let col_desc = find_exact(&[
+        "opis",
+        "nazwa",
+        "name",
+        "formatka",
+        "element",
+        "customname",
+        "custom_name",
+    ])
+    .or_else(|| (is_erp && doc.headers.len() >= 6).then_some(5));
+    let col_cabinet = find_exact(&[
+        "numer szafki",
+        "nr szafki",
+        "nr_szafki",
+        "szafka",
+        "modul",
+        "cabinet",
+    ]);
     let col_comment = find_exact(&["komentarz", "uwagi", "notatka", "comment", "notes"]);
     let col_grain = find_exact(&["sloj", "uslojenie", "grain", "kierunek"]);
-    let col_pdf_no = find_exact(&["nr elementu w pdf", "nr pdf", "pdf", "lp", "nr"]);
-    let col_zakladka = find_exact(&["zakladka", "obrzeze", "edge", "okleina"])
+    let col_pdf_no = find_exact(&[
+        "nr elementu w pdf",
+        "nr pdf",
+        "pdf",
+        "lp",
+        "nr",
+        "no",
+        "panelno",
+        "panel_no",
+    ]);
+    let col_zakladka = find_exact(&["zakladka", "obrzeze", "edge", "edgeband", "okleina"])
         .or_else(|| (is_erp && doc.headers.len() >= 23).then_some(22));
 
     CsvColumnMap {
@@ -896,7 +943,28 @@ pub fn detect_csv_columns_smart(
             }
         }
         if map.col_thk.is_none() {
-            if let Some(&(c, _, _)) = numeric_cols.iter().find(|&&(_, avg, _)| (2.5..=42.0).contains(&avg)) {
+            let is_seq_idx = |vals: &[f64]| -> bool {
+                vals.len() >= 3
+                    && (vals[0] - 1.0).abs() < 1e-4
+                    && vals.windows(2).all(|w| (w[1] - w[0] - 1.0).abs() < 1e-4)
+            };
+            let thk_cand = numeric_cols
+                .iter()
+                .filter(|&&(c, avg, _)| {
+                    if !(2.5..=42.0).contains(&avg) {
+                        return false;
+                    }
+                    let mut col_vals = Vec::new();
+                    for row in doc.rows.iter().take(sample_n) {
+                        if let Some(v) = row.get(c).and_then(|s| parse_csv_f64(s)) {
+                            col_vals.push(v);
+                        }
+                    }
+                    !is_seq_idx(&col_vals)
+                })
+                .map(|&(c, _, _)| c)
+                .next();
+            if let Some(c) = thk_cand {
                 map.col_thk = Some(c);
             }
         }
@@ -922,19 +990,49 @@ pub fn detect_csv_columns_smart(
     map
 }
 
-/// Ekstrahuje kod formatki z nazwy pliku STEP (np. `SZ-01-18_Panel_425,7x740` → `SZ-01-18`).
+fn is_dim_token(seg: &str) -> bool {
+    let parts: Vec<&str> = seg.split(['x', 'X', '×']).collect();
+    parts.len() >= 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && parse_csv_f64(p).is_some())
+}
+
+/// Usuwa końcowy sufiks wymiarów z nazwy pliku STEP (np. `S05_09_drawer_01_18x476x589` → `S05_09_drawer_01`).
+pub fn strip_trailing_dim_suffix(stem: &str) -> String {
+    let trimmed = stem.trim();
+    if let Some((head, tail)) = trimmed.rsplit_once('_') {
+        if is_dim_token(tail) {
+            return head.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Ekstrahuje kod formatki z nazwy pliku STEP (np. `SZ-01-18_Panel_425,7x740` → `SZ-01-18`,
+/// `S05_01_18x560x780` → `S05_01`, `S14_P15_Polka` → `S14_P15`).
 pub fn extract_part_code(file_stem: &str) -> String {
     let trimmed = file_stem.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    // Pierwszy segment przed '_' lub spacją, jeśli zawiera cyfrę (np. SZ-01-18, PA-01-17, S01-02)
-    let first = trimmed
+    let segs: Vec<&str> = trimmed
         .split(|c: char| c == '_' || c.is_whitespace())
-        .next()
-        .unwrap_or(trimmed)
-        .trim();
-    if !first.is_empty() && first.chars().any(|c| c.is_ascii_digit()) {
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(&first) = segs.first() else {
+        return String::new();
+    };
+    if first.chars().any(|c| c.is_ascii_digit()) {
+        if let Some(&second) = segs.get(1) {
+            if !first.contains('-')
+                && second.len() <= 8
+                && second.chars().any(|c| c.is_ascii_digit())
+                && !is_dim_token(second)
+            {
+                return format!("{first}_{second}");
+            }
+        }
         first.to_string()
     } else {
         trimmed.to_string()
@@ -1209,15 +1307,25 @@ pub fn run_step_csv_pairing_with_map(
         let step_code_low = step_code.to_lowercase();
         let step_code_norm = normalize_equivalent_code(&step_code);
         let stem_low = p.file_stem.trim().to_lowercase();
+        let stem_no_dims = strip_trailing_dim_suffix(&stem_low);
 
-        // 1) Dopasowanie wiersza CSV (najpierw dokładny kod, potem znormalizowany, potem plik)
+        // 1) Dopasowanie wiersza CSV (pełna nazwa / pełny kod, potem krótki kod, potem znormalizowany, potem prefiks)
         let matched_csv = csv_rows
             .iter()
             .enumerate()
             .find(|(ci, cr)| {
                 !matched_csv_indices.contains(ci)
-                    && ((!cr.code_low.is_empty() && cr.code_low == step_code_low)
-                        || (!cr.file_low.is_empty() && cr.file_low == stem_low))
+                    && ((!cr.file_low.is_empty()
+                        && (cr.file_low == stem_low || cr.file_low == stem_no_dims))
+                        || (!cr.code_low.is_empty()
+                            && (cr.code_low == stem_no_dims || cr.code_low == step_code_low)))
+            })
+            .or_else(|| {
+                csv_rows.iter().enumerate().find(|(ci, cr)| {
+                    !matched_csv_indices.contains(ci)
+                        && !cr.code_low.is_empty()
+                        && extract_part_code(&cr.code).to_lowercase() == step_code_low
+                })
             })
             .or_else(|| {
                 csv_rows.iter().enumerate().find(|(ci, cr)| {
@@ -1668,6 +1776,43 @@ pub fn run_step_csv_pairing_with_map(
     report
 }
 
+/// Rozdziela wczytane formatki STEP pomiędzy wiele załadowanych plików CSV tak,
+/// aby każde CSV dostało do parowania wyłącznie swoje dopasowane formatki (bez dublowania
+/// niesparowanych STEP-ów z innych szafek). Zwraca indeksy STEP-ów przypisanych do każdego CSV
+/// oraz indeksy STEP-ów niepasujących do żadnego CSV.
+pub fn partition_panels_across_csvs(
+    panels: &[StepPanelInput<'_>],
+    csvs: &[(&CsvTableDocument, &str, Option<&CsvColumnMap>)],
+    drawer_long_then_short: bool,
+) -> (Vec<Vec<usize>>, Vec<usize>) {
+    let mut assigned: Vec<Option<usize>> = vec![None; panels.len()];
+    let mut per_csv: Vec<Vec<usize>> = vec![Vec::new(); csvs.len()];
+
+    for (ci, &(doc, name, map_opt)) in csvs.iter().enumerate() {
+        let map = map_opt
+            .cloned()
+            .unwrap_or_else(|| detect_csv_columns_smart(doc, panels));
+        let probe = run_step_csv_pairing_with_map(panels, doc, name, drawer_long_then_short, &map);
+        for row in &probe.rows {
+            if let Some(p_idx) = row.panel_idx {
+                if row.csv_row_idx.is_some()
+                    && assigned.get(p_idx).is_some_and(|a| a.is_none())
+                {
+                    assigned[p_idx] = Some(ci);
+                    per_csv[ci].push(p_idx);
+                }
+            }
+        }
+    }
+
+    let unmatched: Vec<usize> = assigned
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| a.is_none().then_some(i))
+        .collect();
+    (per_csv, unmatched)
+}
+
 /// Przepisuje dowolny sparowany CSV na pełny **standard produkcyjny Tekton** (28 kolumn):
 /// - kol. 1..22: `FORMATKA_WIOR`, `L`, `W`, `T`, `Ilość`, `Opis`, …, kol. 14 `Zlecenie`, kol. 17 `Typ`, kol. 18 `Klient`, kol. 22 `Słój`,
 /// - kol. 23 (`Zakladka`): kod obrzeży `2D2K` / `1K0D` / `0D0K`,
@@ -1828,6 +1973,7 @@ mod tests {
             operations: Vec::new(),
             warnings: Vec::new(),
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         }
     }
 
@@ -2077,6 +2223,150 @@ mod tests {
         let r2 = &report.rows[2];
         assert!(!r2.force_no_edges_hdf);
         assert_eq!(r2.detected_surface_face, Some(SurfaceFace::AcrylicTop));
+    }
+
+    #[test]
+    fn solidcraft_multi_csv_matches_panel_code_and_thickness_before_and_after_pairing() {
+        let csv_5 = concat!(
+            "No;Cabinet;PanelNo;CustomName;PanelCode;Length [mm];Width [mm];Thickness [mm];Edgeband;Decor;Grain;Qty [pcs];Area [m2]\r\n",
+            "1;S05;01;;S05_01;780.0;560.0;18.0;1D0K;Alpine White W980;Solid;1;0.437\r\n",
+            "2;S05;02;;S05_02;780.0;560.0;18.0;1D0K;Alpine White W980;Solid;1;0.437\r\n",
+            "3;S05;03;;S05_03;664.0;558.0;18.0;1D0K;Alpine White W980;Solid;1;0.371\r\n",
+            "8;S05;09;drawer_01_bottom_vbox_slim_500_h210;S05_09_drawer_01_bottom_vbox_slim_500_h210;589.0;476.0;18.0;0D0K;Alpine White W980;Solid;1;0.280\r\n",
+        );
+        let csv_6 = concat!(
+            "No;Cabinet;PanelNo;CustomName;PanelCode;Length [mm];Width [mm];Thickness [mm];Edgeband;Decor;Grain;Qty [pcs];Area [m2]\r\n",
+            "1;S06;01;;S06_01;780.0;560.0;18.0;1D0K;Alpine White W980;Solid;1;0.437\r\n",
+        );
+        let csv_7 = concat!(
+            "No;Cabinet;PanelNo;CustomName;PanelCode;Length [mm];Width [mm];Thickness [mm];Edgeband;Decor;Grain;Qty [pcs];Area [m2]\r\n",
+            "1;S07;585;;S07_585;558.0;544.0;18.0;0D1K;Alpine White W980;Solid;1;0.304\r\n",
+        );
+        let d5 = CsvTableDocument::parse_str(csv_5, CsvEncoding::Utf8).unwrap();
+        let d6 = CsvTableDocument::parse_str(csv_6, CsvEncoding::Utf8).unwrap();
+        let d7 = CsvTableDocument::parse_str(csv_7, CsvEncoding::Utf8).unwrap();
+
+        let p5_3 = make_panel("S05_03_18x558x664", 664.0, 558.0, 18.0, EdgeBanding::default());
+        let p5_9 = make_panel(
+            "S05_09_drawer_01_bottom_vbox_slim_500_h210_18x476x589",
+            589.0,
+            476.0,
+            18.0,
+            EdgeBanding::default(),
+        );
+        let p6_1 = make_panel("S06_01_18x560x780", 780.0, 560.0, 18.0, EdgeBanding::default());
+        let p7_1 = make_panel("S07_585_18x544x558", 558.0, 544.0, 18.0, EdgeBanding::default());
+
+        // 1) Dopasowanie PRZED parowaniem trafia od razu do właściwych grup CSV
+        assert!(crate::csv_edges::match_panel_to_csv_doc(&d5, &p5_3.id, &p5_3, &p5_3.edges).is_some());
+        assert!(crate::csv_edges::match_panel_to_csv_doc(&d6, &p5_3.id, &p5_3, &p5_3.edges).is_none());
+        let m5_3 = crate::csv_edges::match_panel_to_csv_doc(&d5, &p5_3.id, &p5_3, &p5_3.edges).unwrap();
+        assert_eq!(m5_3.csv_thickness, Some(18.0), "Nie wolno brać numeru Lp/No jako grubości!");
+        assert!(!m5_3.thk_mismatch);
+        assert!(crate::csv_edges::match_panel_to_csv_doc(&d5, &p5_9.id, &p5_9, &p5_9.edges).is_some());
+        assert!(crate::csv_edges::match_panel_to_csv_doc(&d6, &p6_1.id, &p6_1, &p6_1.edges).is_some());
+        assert!(crate::csv_edges::match_panel_to_csv_doc(&d7, &p7_1.id, &p7_1, &p7_1.edges).is_some());
+
+        // 2) partycjonowanie między 3 CSV + przepisanie na standard Tekton
+        let panels = vec![
+            StepPanelInput {
+                panel_idx: 0,
+                file_stem: &p5_3.id,
+                dxf_program: &p5_3,
+                edges: &p5_3.edges,
+                route: MachiningRoute::NestingDrill,
+            },
+            StepPanelInput {
+                panel_idx: 1,
+                file_stem: &p5_9.id,
+                dxf_program: &p5_9,
+                edges: &p5_9.edges,
+                route: MachiningRoute::CutOnly,
+            },
+            StepPanelInput {
+                panel_idx: 2,
+                file_stem: &p6_1.id,
+                dxf_program: &p6_1,
+                edges: &p6_1.edges,
+                route: MachiningRoute::NestingDrill,
+            },
+            StepPanelInput {
+                panel_idx: 3,
+                file_stem: &p7_1.id,
+                dxf_program: &p7_1,
+                edges: &p7_1.edges,
+                route: MachiningRoute::NestingDrill,
+            },
+        ];
+        let (per_csv, unmatched) = partition_panels_across_csvs(
+            &panels,
+            &[(&d5, "d5.csv", None), (&d6, "d6.csv", None), (&d7, "d7.csv", None)],
+            true,
+        );
+        assert!(unmatched.is_empty());
+        assert_eq!(per_csv[0], vec![0, 1]);
+        assert_eq!(per_csv[1], vec![2]);
+        assert_eq!(per_csv[2], vec![3]);
+
+        let sub0: Vec<_> = per_csv[0].iter().map(|&i| panels[i].clone()).collect();
+        let rep0 = run_step_csv_pairing(&sub0, &d5, "d5.csv", true);
+        assert_eq!(rep0.step_only_count, 0);
+        for r in &rep0.rows {
+            if r.panel_idx.is_some() {
+                assert_eq!(r.csv_thickness, Some(18.0));
+                assert!(!r.thk_mismatch);
+                assert!(!r.force_no_edges_hdf, "Wiersz No=3 z grubością 18 nie jest HDF/3mm!");
+            }
+        }
+
+        // 3) Prawdziwy katalog Kuchnia_Zlew jeśli istnieje na dysku (44 STEP + 3 CSV = 19 / 10 / 15)
+        let dir = Path::new(r"f:\User\vnsfdg2\Documents\Solid_Dock\STEP\Kuchnia_Zlew");
+        if dir.is_dir() {
+            let f5 = CsvTableDocument::load_from_file(&dir.join("szafka_700_rozkroj.csv")).unwrap();
+            let f6 = CsvTableDocument::load_from_file(&dir.join("Szafka_780_zlew_rozkroj.csv")).unwrap();
+            let f7 = CsvTableDocument::load_from_file(&dir.join("szafka_580_rozkroj.csv")).unwrap();
+            let mut stems: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let p = e.path();
+                    p.extension()
+                        .and_then(|s| s.to_str())
+                        .filter(|ext| ext.eq_ignore_ascii_case("step"))
+                        .and_then(|_| p.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+                })
+                .collect();
+            stems.sort();
+            let dummy_progs: Vec<PanelProgram> = stems
+                .iter()
+                .map(|s| make_panel(s, 780.0, 560.0, 18.0, EdgeBanding::default()))
+                .collect();
+            let real_inputs: Vec<StepPanelInput<'_>> = stems
+                .iter()
+                .zip(dummy_progs.iter())
+                .enumerate()
+                .map(|(i, (s, pr))| StepPanelInput {
+                    panel_idx: i,
+                    file_stem: s,
+                    dxf_program: pr,
+                    edges: &pr.edges,
+                    route: MachiningRoute::CutOnly,
+                })
+                .collect();
+            let (real_per, real_unmatched) = partition_panels_across_csvs(
+                &real_inputs,
+                &[
+                    (&f5, "szafka_700_rozkroj.csv", None),
+                    (&f6, "Szafka_780_zlew_rozkroj.csv", None),
+                    (&f7, "szafka_580_rozkroj.csv", None),
+                ],
+                true,
+            );
+            assert!(real_unmatched.is_empty(), "Wszystkie 44 STEP powinny dopasować swój CSV");
+            assert_eq!(real_per[0].len(), 19);
+            assert_eq!(real_per[1].len(), 10);
+            assert_eq!(real_per[2].len(), 15);
+        }
     }
 }
 

@@ -123,6 +123,20 @@ impl NestRotationMode {
             Self::Continuous => "Ciągły 360°",
         }
     }
+
+    /// Krok obrotu dla klawisza `R` w trybie ręcznego przesuwania Nestingu.
+    /// - `RespectGrain` (`0°`): `None` (obrót całkowicie zablokowany, również dla `R`).
+    /// - `Step90` (`90°`): `Some(90.0)`.
+    /// - `Step5` (`5°`): `Some(5.0)`.
+    /// - `Continuous` (`Dowolny`): `Some(15.0)` (lub `Some(1.0)` z przytrzymanym `Shift`).
+    pub fn manual_rotate_step_deg(self, shift_down: bool) -> Option<f64> {
+        match self {
+            Self::RespectGrain => None,
+            Self::Step90 => Some(90.0),
+            Self::Step5 => Some(5.0),
+            Self::Continuous => Some(if shift_down { 1.0 } else { 15.0 }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -424,49 +438,97 @@ impl NestInputPart {
             .iter_mut()
             .zip(loaded.program.operations.iter())
         {
-            if let (
-                Operation::MillPocket {
-                    informative_only: dst_inf,
-                    ..
-                },
-                Operation::MillPocket {
-                    informative_only: src_inf,
-                    ..
-                },
-            ) = (dst, src)
-            {
-                *dst_inf = *src_inf;
+            match (dst, src) {
+                (
+                    Operation::MillPocket {
+                        informative_only: dst_inf,
+                        target: dst_t,
+                        ..
+                    },
+                    Operation::MillPocket {
+                        informative_only: src_inf,
+                        target: src_t,
+                        ..
+                    },
+                ) => {
+                    *dst_inf = *src_inf;
+                    *dst_t = *src_t;
+                }
+                (
+                    Operation::VerticalDrill {
+                        target: dst_t,
+                        mill_as_pocket: dst_mp,
+                        ..
+                    },
+                    Operation::VerticalDrill {
+                        target: src_t,
+                        mill_as_pocket: src_mp,
+                        ..
+                    },
+                ) => {
+                    *dst_t = *src_t;
+                    *dst_mp = *src_mp;
+                }
+                (
+                    Operation::Groove { target: dst_t, .. },
+                    Operation::Groove { target: src_t, .. },
+                )
+                | (
+                    Operation::ContourCut { target: dst_t, .. },
+                    Operation::ContourCut { target: src_t, .. },
+                ) => {
+                    *dst_t = *src_t;
+                }
+                _ => {}
             }
         }
+        panel_copy.disabled_ops = loaded.program.disabled_ops.clone();
         let mut nesting_cutout_bboxes: Vec<[f64; 4]> = Vec::new();
-        for op in &panel_copy.operations {
-            if let Operation::MillPocket {
-                informative_only: true,
-                circle,
-                contour,
-                ..
-            } = op
-            {
-                if let Some((cx_pp, cy_pp, dia)) = *circle {
-                    let (cx, cy) = crate::dxf_writer::to_dxf_xy(&panel_copy, cx_pp, cy_pp);
-                    let r = dia * 0.5;
-                    nesting_cutout_bboxes.push([cx - r, cy - r, cx + r, cy + r]);
-                } else if !contour.is_empty() {
-                    let mut min_x = f64::INFINITY;
-                    let mut min_y = f64::INFINITY;
-                    let mut max_x = f64::NEG_INFINITY;
-                    let mut max_y = f64::NEG_INFINITY;
-                    for pt in contour {
-                        let (dx, dy) = crate::dxf_writer::to_dxf_xy(&panel_copy, pt.x, pt.y);
-                        min_x = min_x.min(dx);
-                        min_y = min_y.min(dy);
-                        max_x = max_x.max(dx);
-                        max_y = max_y.max(dy);
-                    }
-                    if min_x.is_finite() {
-                        nesting_cutout_bboxes.push([min_x, min_y, max_x, max_y]);
+        for (op_idx, op) in panel_copy.operations.iter().enumerate() {
+            if panel_copy.is_op_disabled(op_idx) {
+                continue;
+            }
+            match op {
+                Operation::MillPocket {
+                    informative_only,
+                    target,
+                    circle,
+                    contour,
+                    ..
+                } if *informative_only || *target == crate::model::OpTarget::Nesting => {
+                    if let Some((cx_pp, cy_pp, dia)) = *circle {
+                        let (cx, cy) = crate::dxf_writer::to_dxf_xy(&panel_copy, cx_pp, cy_pp);
+                        let r = dia * 0.5;
+                        nesting_cutout_bboxes.push([cx - r, cy - r, cx + r, cy + r]);
+                    } else if !contour.is_empty() {
+                        let mut min_x = f64::INFINITY;
+                        let mut min_y = f64::INFINITY;
+                        let mut max_x = f64::NEG_INFINITY;
+                        let mut max_y = f64::NEG_INFINITY;
+                        for pt in contour {
+                            let (dx, dy) = crate::dxf_writer::to_dxf_xy(&panel_copy, pt.x, pt.y);
+                            min_x = min_x.min(dx);
+                            min_y = min_y.min(dy);
+                            max_x = max_x.max(dx);
+                            max_y = max_y.max(dy);
+                        }
+                        if min_x.is_finite() {
+                            nesting_cutout_bboxes.push([min_x, min_y, max_x, max_y]);
+                        }
                     }
                 }
+                Operation::VerticalDrill {
+                    target: crate::model::OpTarget::Nesting,
+                    x,
+                    y,
+                    diameter,
+                    ..
+                } => {
+                    let (cx, cy) = crate::dxf_writer::to_dxf_xy(&panel_copy, *x, *y);
+                    let r = diameter * 0.5;
+                    nesting_cutout_bboxes.push([cx - r, cy - r, cx + r, cy + r]);
+                }
+                _ => {}
             }
         }
         let has_acrylic_face =
@@ -672,6 +734,7 @@ impl NestInputPart {
             operations: Vec::new(),
             warnings: Vec::new(),
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
         let scene = build_dxf_scene(&strip_prog, dxf_opts);
         Self {
@@ -2101,9 +2164,13 @@ impl ManualDragCollider {
         inst
     }
 
-    /// Swobodny obrót `+90°` CCW wokół środka formatki bez sprawdzania kolizji (dla trybu ducha z `Ctrl` oraz wklejania ze `Schowka`).
-    pub fn rotate_90_ccw_unconstrained(&self, inst: &NestedPartInstance) -> (f64, f64, f64) {
-        let new_rot = (inst.rotation_deg + 90.0).rem_euclid(360.0);
+    /// Swobodny obrót `+step_deg°` CCW wokół środka formatki bez sprawdzania kolizji (dla trybu ducha z `Ctrl` oraz wklejania ze `Schowka`).
+    pub fn rotate_ccw_unconstrained(
+        &self,
+        inst: &NestedPartInstance,
+        step_deg: f64,
+    ) -> (f64, f64, f64) {
+        let new_rot = (inst.rotation_deg + step_deg).rem_euclid(360.0);
         let cx = inst.label_center[0];
         let cy = inst.label_center[1];
         let old_rad = inst.rotation_deg.to_radians();
@@ -2117,6 +2184,11 @@ impl ManualDragCollider {
         let new_rad = new_rot.to_radians();
         let rotated_local = transform_pt(local_center_unrot, inst.reflected, new_rad, 0.0, 0.0);
         (cx - rotated_local[0], cy - rotated_local[1], new_rot)
+    }
+
+    /// Swobodny obrót `+90°` CCW wokół środka formatki bez sprawdzania kolizji (dla trybu ducha z `Ctrl` oraz wklejania ze `Schowka`).
+    pub fn rotate_90_ccw_unconstrained(&self, inst: &NestedPartInstance) -> (f64, f64, f64) {
+        self.rotate_ccw_unconstrained(inst, 90.0)
     }
 
     /// Sprawdza w ułamku milisekundy w `jagua-rs` (`CDEngine`), czy podana pozycja koliduje
@@ -2196,10 +2268,14 @@ impl ManualDragCollider {
         (best.0, best.1, true)
     }
 
-    /// Próbuje obrócić formatkę o `+90°` CCW wokół jej aktualnego środka wizualnego (`label_center`).
+    /// Próbuje obrócić formatkę o `+step_deg°` CCW wokół jej aktualnego środka wizualnego (`label_center`).
     /// Jeśli po obrocie lekko zahacza o sąsiada lub krawędź, szuka minimalnego odsunięcia (do 45 mm).
-    pub fn try_rotate_90_ccw(&self, inst: &NestedPartInstance) -> Option<(f64, f64, f64)> {
-        let new_rot = (inst.rotation_deg + 90.0).rem_euclid(360.0);
+    pub fn try_rotate_ccw(
+        &self,
+        inst: &NestedPartInstance,
+        step_deg: f64,
+    ) -> Option<(f64, f64, f64)> {
+        let new_rot = (inst.rotation_deg + step_deg).rem_euclid(360.0);
         let cx = inst.label_center[0];
         let cy = inst.label_center[1];
 
@@ -2240,6 +2316,11 @@ impl ManualDragCollider {
             }
         }
         None
+    }
+
+    /// Próbuje obrócić formatkę o `+90°` CCW wokół jej aktualnego środka wizualnego (`label_center`).
+    pub fn try_rotate_90_ccw(&self, inst: &NestedPartInstance) -> Option<(f64, f64, f64)> {
+        self.try_rotate_ccw(inst, 90.0)
     }
 
     /// Aktualizuje geometrię `NestedPartInstance` po zmianie `(tx, ty, rotation_deg)`.
@@ -4830,10 +4911,13 @@ mod tests {
                 diameter: 8.0,
                 depth: 14.0,
                 is_through: false,
+                target: Default::default(),
+                mill_as_pocket: false,
             }],
             edges: EdgeBanding::default(),
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
         let loaded = LoadedStepPanel {
             source_path: None,
@@ -4946,10 +5030,12 @@ mod tests {
                 ],
                 mill_config: Default::default(),
                 informative_only: false,
+                target: Default::default(),
             }],
             edges: EdgeBanding::default(),
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
         let frame_loaded = LoadedStepPanel {
             source_path: None,
@@ -5002,6 +5088,7 @@ mod tests {
             edges: EdgeBanding::default(),
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
         let tri_loaded = LoadedStepPanel {
             source_path: None,

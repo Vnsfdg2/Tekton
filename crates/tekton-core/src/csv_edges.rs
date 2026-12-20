@@ -932,35 +932,71 @@ pub fn match_panel_to_csv_doc(
     edges: &EdgeBanding,
 ) -> Option<CsvPartMatchInfo> {
     let stem_clean = strip_known_ext(file_stem).trim().to_lowercase();
+    let stem_no_dims = crate::step_csv_pairing::strip_trailing_dim_suffix(&stem_clean);
     let code_prefix = crate::step_csv_pairing::extract_part_code(file_stem).to_lowercase();
     let id_clean = panel.id.trim().to_lowercase();
     let norm_id = normalize_equivalent_code(&code_prefix);
 
     // Wykryj indeksy kluczowych kolumn po nagłówkach lub konwencji 28-kolumnowego CSV ERP
+    let norm_hdr = |h: &str| -> String {
+        let mut s = h.trim().trim_start_matches('\u{feff}').to_lowercase();
+        if let Some(b_start) = s.find('[') {
+            if let Some(b_end) = s[b_start..].find(']') {
+                s = format!("{}{}", s[..b_start].trim(), s[b_start + b_end + 1..].trim());
+            }
+        }
+        s.replace('ł', "l")
+            .replace('ó', "o")
+            .replace('ś', "s")
+            .replace('ć', "c")
+            .replace('ń', "n")
+            .replace('ź', "z")
+            .replace('ż', "z")
+            .replace('ą', "a")
+            .replace('ę', "e")
+            .trim()
+            .to_string()
+    };
+    let norm_headers: Vec<String> = doc.headers.iter().map(|h| norm_hdr(h)).collect();
     let find_col = |names: &[&str]| -> Option<usize> {
-        doc.headers.iter().position(|h| {
-            let low = h.trim().to_ascii_lowercase();
-            names.iter().any(|n| low == *n)
-        })
+        norm_headers
+            .iter()
+            .position(|low| names.iter().any(|n| low == *n))
     };
     let col_file = find_col(&["nazwa_pliku", "plik", "file", "filename"])
         .or_else(|| (doc.headers.len() >= 28).then_some(27));
-    let col_code = find_col(&["nr_szafki", "kod", "id"])
-        .or_else(|| (doc.headers.len() >= 25).then_some(24));
-    let col_desc = find_col(&["nazwa", "opis", "name", "formatka"])
-        .or_else(|| (doc.headers.len() >= 6).then_some(5))
-        .or(Some(0));
-    let col_lpx = find_col(&["lpx", "dlugosc", "długość", "length"])
+    let col_code = find_col(&[
+        "panelcode",
+        "panel_code",
+        "nr_szafki",
+        "kod",
+        "code",
+        "id",
+        "kod formatki",
+        "kod_formatki",
+    ])
+    .or_else(|| (doc.headers.len() >= 25).then_some(24));
+    let col_desc = find_col(&[
+        "nazwa",
+        "opis",
+        "name",
+        "formatka",
+        "element",
+        "customname",
+        "custom_name",
+    ])
+    .or_else(|| (doc.headers.len() >= 6).then_some(5));
+    let col_lpx = find_col(&["lpx", "dlugosc", "length", "dl", "dl."])
         .or_else(|| (doc.headers.len() >= 4).then_some(1));
-    let col_lpy = find_col(&["lpy", "szerokosc", "szerokość", "width"])
+    let col_lpy = find_col(&["lpy", "szerokosc", "width", "szer", "szer."])
         .or_else(|| (doc.headers.len() >= 4).then_some(2));
-    let col_lpz = find_col(&["lpz", "grubosc", "grubość", "thickness"])
+    let col_lpz = find_col(&["lpz", "grubosc", "thickness", "gr", "gr."])
         .or_else(|| (doc.headers.len() >= 4).then_some(3));
-    let col_qty = find_col(&["ilosc", "ilość", "szt", "qty", "quantity"])
+    let col_qty = find_col(&["ilosc", "szt", "szt.", "qty", "quantity"])
         .or_else(|| (doc.headers.len() >= 5).then_some(4));
-    let col_zak = find_col(&["zakladka", "zakładka", "obrzeze", "obrzeże", "edge"])
+    let col_zak = find_col(&["zakladka", "obrzeze", "edge", "edgeband", "okleina"])
         .or_else(|| (doc.headers.len() >= 23).then_some(22));
-    let col_mat = find_col(&["faktyczny_material", "płyta", "plyta", "material", "materiał", "dekor"])
+    let col_mat = find_col(&["faktyczny_material", "plyta", "material", "dekor", "decor", "kolor"])
         .or_else(|| (doc.headers.len() >= 24).then_some(23));
     let col_route = find_col(&["trasa_cnc", "trasa", "wiercenia"])
         .or_else(|| (doc.headers.len() >= 26).then_some(25));
@@ -972,16 +1008,28 @@ pub fn match_panel_to_csv_doc(
         };
         let f_val = strip_known_ext(cell(col_file)).to_lowercase();
         let c_val = cell(col_code).to_lowercase();
+        let c_short = if c_val.is_empty() {
+            String::new()
+        } else {
+            crate::step_csv_pairing::extract_part_code(&c_val).to_lowercase()
+        };
         let d_val = strip_known_ext(cell(col_desc)).to_lowercase();
         let r0_val = strip_known_ext(row.first().map(|s| s.trim()).unwrap_or("")).to_lowercase();
+        let allow_r0 = col_code.is_none()
+            && col_file.is_none()
+            && r0_val.chars().any(|c| c.is_ascii_alphabetic());
 
-        let exact = (!f_val.is_empty() && (f_val == stem_clean || f_val == id_clean))
+        let exact = (!f_val.is_empty()
+            && (f_val == stem_clean || f_val == stem_no_dims || f_val == id_clean))
             || (!c_val.is_empty()
-                && (c_val == code_prefix
+                && (c_val == stem_no_dims
+                    || c_val == code_prefix
                     || c_val == id_clean
+                    || (!c_short.is_empty() && c_short == code_prefix)
                     || normalize_equivalent_code(&c_val) == norm_id))
-            || (!d_val.is_empty() && (d_val == stem_clean || d_val == id_clean))
-            || (!r0_val.is_empty()
+            || (!d_val.is_empty() && (d_val == stem_clean || d_val == stem_no_dims || d_val == id_clean))
+            || (allow_r0
+                && !r0_val.is_empty()
                 && (r0_val == code_prefix || r0_val == stem_clean || r0_val == id_clean));
         if exact {
             matched_idx = Some(idx);
@@ -989,7 +1037,13 @@ pub fn match_panel_to_csv_doc(
         }
         if matched_idx.is_none()
             && ((!f_val.is_empty() && (stem_clean.contains(&f_val) || f_val.contains(&stem_clean)))
-                || (!d_val.is_empty() && (stem_clean.contains(&d_val) || d_val.contains(&stem_clean))))
+                || (!c_val.is_empty()
+                    && c_val.len() >= 4
+                    && (stem_clean.starts_with(&format!("{c_val}_"))
+                        || stem_clean.starts_with(&format!("{c_val} "))))
+                || (!d_val.is_empty()
+                    && d_val.len() >= 4
+                    && (stem_clean.contains(&d_val) || d_val.contains(&stem_clean))))
         {
             matched_idx = Some(idx);
         }
@@ -2053,6 +2107,7 @@ FORMATKA_WIOR;1897;407;18;1;Drzwi;;;;;;;;6950;;;WIOROWA;LUMENA_GARBARCZYK;;;;0;2
             },
             warnings: vec![],
             flipped_top_bottom: false,
+            disabled_ops: Default::default(),
         };
 
         let matched = apply_csv_edges_from_str(csv_17, std::slice::from_mut(&mut p));

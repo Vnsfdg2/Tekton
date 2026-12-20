@@ -15,12 +15,26 @@ use tekton_core::mill_planner::{
     is_editable_milling_op, plan_operation_passes, tessellate_open_chain,
 };
 use tekton_core::model::{
-    GrainDirection, MachiningRoute, Operation, PanelProgram, groove_saw_passes,
+    GrainDirection, MachiningRoute, OpTarget, Operation, PanelProgram, groove_saw_passes,
     groove_uses_saw_blade, tessellate_loop,
 };
 use tekton_core::transforms::PanelTransform;
 use std::collections::HashSet;
 use std::f64::consts::PI;
+
+/// Kolor limonkowego narzędzia przypisywania obróbek (AUTO / NESTING / WIERTARKA / OTWORY)
+/// oraz warstwy `Layer::Machining`.
+pub const COL_OP_TOOL: Color32 = Color32::from_rgb(0x95, 0xd6, 0x24);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpAssignMode {
+    #[default]
+    Auto,
+    Nesting,
+    DrillScx,
+    Holes,
+    Disable,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PartsCanvasTool {
@@ -36,6 +50,8 @@ pub enum PartsCanvasTool {
     AddBevel,
     /// Narzędzie oznaczania strony powierzchni płyty (AKRYL / PLECY / Brak) — kliknięcie w środek formatki.
     ToggleSurfaceFace,
+    /// Limonkowane narzędzie przypisywania obróbek do maszyny (AUTO / NESTING / WIERTARKA / OTWORY).
+    AssignOpTarget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,7 +60,10 @@ pub enum ViewportAction {
     Transform(PanelTransform),
     ResetTransforms,
     OpenMillEditor(usize),
-    ToggleInformativeCutout(usize),
+    ApplyOpAssign {
+        op_idx: usize,
+        mode: OpAssignMode,
+    },
     CycleRoute,
     OpenCsvTable,
     CycleSideProfileView,
@@ -135,6 +154,7 @@ pub struct ViewportState {
     pub allowance_input_mm: f64,
     /// Kąt skosu ze znakiem: `+10°..+89°` = pozytywny (widoczny z góry), `-89°..-10°` = negatywny (ścięty w dół).
     pub bevel_signed_angle_deg: f64,
+    pub op_assign_mode: OpAssignMode,
 }
 
 impl Default for ViewportState {
@@ -156,6 +176,7 @@ impl Default for ViewportState {
             active_parts_tool: PartsCanvasTool::Select,
             allowance_input_mm: 50.0,
             bevel_signed_angle_deg: 45.0,
+            op_assign_mode: OpAssignMode::Auto,
         }
     }
 }
@@ -764,6 +785,7 @@ pub fn draw_cad_viewport(
             PartsCanvasTool::Select
                 | PartsCanvasTool::ToggleSurfaceFace
                 | PartsCanvasTool::ToggleEdgeBand
+                | PartsCanvasTool::AssignOpTarget
         ) {
             if let Some(ptr) = pointer_pos {
                 let mut best: Option<(usize, f32)> = None;
@@ -920,7 +942,8 @@ pub fn draw_cad_viewport(
                         }
                             PartsCanvasTool::Select
                             | PartsCanvasTool::ToggleSurfaceFace
-                            | PartsCanvasTool::ToggleEdgeBand => {}
+                            | PartsCanvasTool::ToggleEdgeBand
+                            | PartsCanvasTool::AssignOpTarget => {}
                     }
 
                     if response.clicked() {
@@ -953,7 +976,8 @@ pub fn draw_cad_viewport(
                             }
                             PartsCanvasTool::Select
                             | PartsCanvasTool::ToggleSurfaceFace
-                            | PartsCanvasTool::ToggleEdgeBand => ViewportAction::None,
+                            | PartsCanvasTool::ToggleEdgeBand
+                            | PartsCanvasTool::AssignOpTarget => ViewportAction::None,
                         };
                     }
                 }
@@ -1651,6 +1675,11 @@ pub fn draw_cad_viewport(
     let mach_visible = parts_csv_overlay
         .and_then(|o| o.layers)
         .map_or(true, |ls| ls.alpha(crate::layers::Layer::Machining) > 0.0);
+    let assign_active =
+        is_parts_csv_stage && vp.active_parts_tool == PartsCanvasTool::AssignOpTarget;
+    let col_target_nest = Color32::from_rgb(56, 189, 248);
+    let col_target_drill = Color32::from_rgb(245, 158, 11);
+    let col_dim_op = Color32::from_rgba_unmultiplied(115, 124, 136, 75);
     vp.hovered_op = None;
     for (idx, op) in panel.operations.iter().enumerate() {
         if !mach_visible {
@@ -1671,7 +1700,32 @@ pub fn draw_cad_viewport(
         };
 
         let is_sel = *selection == Some(Selection::Op(idx));
-        let col = kind.color();
+        let is_disabled = panel.is_op_disabled(idx);
+        let eff_target = op.effective_op_target();
+        let col_disabled = Color32::from_rgba_unmultiplied(115, 124, 136, 95);
+        let assign_tint: Option<Color32> = if is_disabled {
+            Some(col_disabled)
+        } else if assign_active {
+            match vp.op_assign_mode {
+                OpAssignMode::Holes => {
+                    if op.can_toggle_hole_to_mill() {
+                        Some(COL_OP_TOOL)
+                    } else {
+                        Some(col_dim_op)
+                    }
+                }
+                OpAssignMode::Disable => Some(Color32::from_rgb(248, 113, 113)),
+                OpAssignMode::Auto | OpAssignMode::Nesting | OpAssignMode::DrillScx => {
+                    Some(match eff_target {
+                        OpTarget::Nesting | OpTarget::Auto => col_target_nest,
+                        OpTarget::DrillScx => col_target_drill,
+                    })
+                }
+            }
+        } else {
+            None
+        };
+        let col = assign_tint.unwrap_or_else(|| kind.color());
         let is_ghost = op_face == 6;
 
         let hit_rect = match op {
@@ -1681,35 +1735,79 @@ pub fn draw_cad_viewport(
                 y,
                 diameter,
                 is_through,
+                mill_as_pocket,
                 ..
             } => {
                 let c = Pos2::new(sx(*x), sy(*y));
                 let r_mm = (*diameter as f32) * 0.5;
                 let r = (r_mm * scale).max(1.2_f32);
                 let is_lamello_imbus = !*is_through
+                    && !*mill_as_pocket
                     && (*face == 5 || *face == 6)
                     && is_edge_lamello_key_hole(panel, *x, *y, *diameter);
 
-                if is_lamello_imbus {
+                if *mill_as_pocket {
+                    // Otwór zamieniony w trybie OTWORY na żółte frezowanie kieszeni / konturu
+                    let mcol = assign_tint.unwrap_or(COL_MILL);
+                    let sw = if is_sel { 2.0_f32 } else { 1.35_f32 };
+                    if *is_through {
+                        painter.circle_filled(c, r.max(1.8_f32), BG_CANVAS);
+                        painter.circle_stroke(c, r.max(1.8_f32), Stroke::new(sw, mcol));
+                        let inner_r = (r_mm - 1.5_f32) * scale;
+                        if inner_r > 2.5_f32 && r - inner_r > 0.5_f32 {
+                            painter.circle_stroke(
+                                c,
+                                inner_r,
+                                Stroke::new(
+                                    (scale * 0.45_f32).clamp(0.55_f32, 0.95_f32),
+                                    Color32::from_rgba_unmultiplied(
+                                        mcol.r(),
+                                        mcol.g(),
+                                        mcol.b(),
+                                        95,
+                                    ),
+                                ),
+                            );
+                        }
+                    } else if is_ghost {
+                        painter.circle_filled(
+                            c,
+                            r.max(1.8_f32),
+                            Color32::from_rgba_unmultiplied(mcol.r(), mcol.g(), mcol.b(), 14),
+                        );
+                        draw_dashed_circle(&painter, c, r.max(1.8_f32), Stroke::new(sw, mcol));
+                    } else {
+                        painter.circle_filled(
+                            c,
+                            r.max(1.8_f32),
+                            Color32::from_rgba_unmultiplied(mcol.r(), mcol.g(), mcol.b(), 54),
+                        );
+                        painter.circle_stroke(c, r.max(1.8_f32), Stroke::new(sw, mcol));
+                    }
+                    Rect::from_center_size(c, Vec2::splat((r + 5.0) * 2.0))
+                } else if is_lamello_imbus {
                     // Otwór pod klucz Clamex z lamello_p14_spec.md (#0a0a0a fill, #ecd2f7 stroke, kropka r=1.4px, bez linii krzyżyka)
+                    let kcol = assign_tint.unwrap_or(COL_LAMELLO_KEY);
                     painter.circle(
                         c,
                         r.max(2.2_f32),
                         Color32::from_rgb(10, 10, 10),
-                        Stroke::new(if is_sel { 2.0_f32 } else { 1.1_f32 }, COL_LAMELLO_KEY),
+                        Stroke::new(if is_sel { 2.0_f32 } else { 1.1_f32 }, kcol),
                     );
-                    painter.circle_filled(c, (1.4_f32).min(r * 0.65), COL_LAMELLO_KEY);
+                    painter.circle_filled(c, (1.4_f32).min(r * 0.65), kcol);
                     Rect::from_center_size(c, Vec2::splat((r + 5.0) * 2.0))
                 } else if *is_through {
                     // Otwór przelotowy: pierścień skaluje się wyłącznie w milimetrach świata (bez puchnięcia przy oddalaniu!)
+                    let tcol = assign_tint.unwrap_or(COL_VDRILL_THRU);
                     let r_thru = (r_mm * scale).max(0.65_f32);
                     let r_ring = (r_mm + 1.45_f32) * scale;
-                    let fill_thru = Color32::from_rgba_unmultiplied(
-                        COL_VDRILL_THRU.r(),
-                        COL_VDRILL_THRU.g(),
-                        COL_VDRILL_THRU.b(),
-                        230,
-                    );
+                    let fill_alpha = if assign_active && vp.op_assign_mode == OpAssignMode::Holes && !op.can_toggle_hole_to_mill() {
+                        65
+                    } else {
+                        230
+                    };
+                    let fill_thru =
+                        Color32::from_rgba_unmultiplied(tcol.r(), tcol.g(), tcol.b(), fill_alpha);
                     painter.circle_filled(c, r_thru, fill_thru);
                     let ring_sw = if is_sel {
                         (1.9_f32).min((scale * 0.9).max(1.05_f32))
@@ -1717,21 +1815,22 @@ pub fn draw_cad_viewport(
                         (scale * 0.48_f32).clamp(0.55_f32, 1.35_f32)
                     };
                     if r_ring > r_thru + 0.35_f32 {
-                        painter.circle_stroke(c, r_ring, Stroke::new(ring_sw, COL_VDRILL_THRU));
+                        painter.circle_stroke(c, r_ring, Stroke::new(ring_sw, tcol));
                     }
                     Rect::from_center_size(c, Vec2::splat((r_ring.max(r_thru) + 4.0) * 2.0))
                 } else if *face == 6 {
                     // Otwór nieprzelotowy robiony od dołu formatki (Face 6): pierścień (w X-Ray lekko przygaszony jako druga strona)
+                    let base_col = assign_tint.unwrap_or(COL_VDRILL);
                     let ring_w = (1.5_f32).min((r * 0.55).max(0.95_f32));
-                    let ring_col = if is_ghost && !is_sel {
+                    let ring_col = if is_ghost && !is_sel && assign_tint.is_none() {
                         Color32::from_rgba_unmultiplied(
-                            COL_VDRILL.r(),
-                            COL_VDRILL.g(),
-                            COL_VDRILL.b(),
+                            base_col.r(),
+                            base_col.g(),
+                            base_col.b(),
                             135,
                         )
                     } else {
-                        COL_VDRILL
+                        base_col
                     };
                     painter.circle_stroke(
                         c,
@@ -1741,11 +1840,17 @@ pub fn draw_cad_viewport(
                     Rect::from_center_size(c, Vec2::splat((r + 5.0) * 2.0))
                 } else {
                     // Otwór nieprzelotowy z góry (Face 5): pełne kółko średnicy otworu
+                    let base_col = assign_tint.unwrap_or(COL_VDRILL);
+                    let fill_alpha = if assign_active && vp.op_assign_mode == OpAssignMode::Holes && !op.can_toggle_hole_to_mill() {
+                        65
+                    } else {
+                        225
+                    };
                     let fill_top = Color32::from_rgba_unmultiplied(
-                        COL_VDRILL.r(),
-                        COL_VDRILL.g(),
-                        COL_VDRILL.b(),
-                        225,
+                        base_col.r(),
+                        base_col.g(),
+                        base_col.b(),
+                        fill_alpha,
                     );
                     painter.circle_filled(c, r, fill_top);
                     if is_sel {
@@ -1806,6 +1911,8 @@ pub fn draw_cad_viewport(
             } => {
                 let mut p14 = P14::default();
                 let stroke_w = if is_sel { 2.0_f32 } else { 1.0_f32 };
+                let lam_edge_col = assign_tint.unwrap_or(COL_LAMELLO);
+                let lam_face_col = assign_tint.unwrap_or(COL_LAMELLO_FACE);
                 if (1..=4).contains(face) {
                     // Nuta w krawędzi — odcinek koła (21 pkt, cięciwa 69,56 mm przy h=14 mm), kolor #a98bd4
                     p14.edge_depth = *max_depth;
@@ -1819,9 +1926,9 @@ pub fn draw_cad_viewport(
                     let screen_pts: Vec<Pos2> =
                         raw_pts.iter().map(|q| Pos2::new(sx(q[0]), sy(q[1]))).collect();
                     let fill_col = Color32::from_rgba_unmultiplied(
-                        COL_LAMELLO.r(),
-                        COL_LAMELLO.g(),
-                        COL_LAMELLO.b(),
+                        lam_edge_col.r(),
+                        lam_edge_col.g(),
+                        lam_edge_col.b(),
                         51,
                     );
                     painter.add(Shape::convex_polygon(
@@ -1831,19 +1938,19 @@ pub fn draw_cad_viewport(
                     ));
                     painter.add(Shape::closed_line(
                         screen_pts.clone(),
-                        Stroke::new(stroke_w, COL_LAMELLO),
+                        Stroke::new(stroke_w, lam_edge_col),
                     ));
                     screen_bounds(&screen_pts).expand(4.0)
                 } else {
                     // Gniazdo w powierzchni — kształt „kości” osadzony idealnie na środku (x, y)
                     let axis_along_u = *direction == 'X';
                     let fill_col = if is_ghost {
-                        Color32::from_rgba_unmultiplied(122, 118, 206, 8)
+                        Color32::from_rgba_unmultiplied(lam_face_col.r(), lam_face_col.g(), lam_face_col.b(), 8)
                     } else {
                         Color32::from_rgba_unmultiplied(
-                            COL_LAMELLO_FACE.r(),
-                            COL_LAMELLO_FACE.g(),
-                            COL_LAMELLO_FACE.b(),
+                            lam_face_col.r(),
+                            lam_face_col.g(),
+                            lam_face_col.b(),
                             52,
                         )
                     };
@@ -1857,7 +1964,7 @@ pub fn draw_cad_viewport(
                         .map(|q| Pos2::new(sx(q[0]), sy(q[1])))
                         .collect();
                     if is_ghost {
-                        let ghost_stroke = Color32::from_rgba_unmultiplied(126, 122, 210, 48);
+                        let ghost_stroke = Color32::from_rgba_unmultiplied(lam_face_col.r(), lam_face_col.g(), lam_face_col.b(), 48);
                         draw_dashed_closed_poly(
                             &painter,
                             &outline_pts,
@@ -1868,7 +1975,7 @@ pub fn draw_cad_viewport(
                     } else {
                         painter.add(Shape::closed_line(
                             outline_pts.clone(),
-                            Stroke::new(stroke_w, COL_LAMELLO_FACE),
+                            Stroke::new(stroke_w, lam_face_col),
                         ));
                     }
                     screen_bounds(&outline_pts).expand(4.0)
@@ -1890,6 +1997,7 @@ pub fn draw_cad_viewport(
                 let mut bounds = Rect::NOTHING;
 
                 // 1. Opcjonalny płytki kołnierz pod zaślepkę (np. 1 mm górnym wrzecionem ATC) — sam kontur bez wypełnienia i bez kreskowania
+                let cab_col = assign_tint.unwrap_or(COL_CABINEO);
                 if collar_depth.is_some() && collar_contour.len() >= 2 {
                     let c_pts: Vec<Pos2> = tessellate_loop(collar_contour, 8.0)
                         .iter()
@@ -1899,9 +2007,9 @@ pub fn draw_cad_viewport(
                         let c_ghost = Stroke::new(
                             0.95_f32,
                             Color32::from_rgba_unmultiplied(
-                                COL_CABINEO.r(),
-                                COL_CABINEO.g(),
-                                COL_CABINEO.b(),
+                                cab_col.r(),
+                                cab_col.g(),
+                                cab_col.b(),
                                 if is_sel { 145 } else { 56 },
                             ),
                         );
@@ -1910,10 +2018,10 @@ pub fn draw_cad_viewport(
                         let c_stroke = Stroke::new(
                             if is_sel { 1.7_f32 } else { 1.05_f32 },
                             Color32::from_rgba_unmultiplied(
-                                COL_CABINEO.r(),
-                                COL_CABINEO.g(),
-                                COL_CABINEO.b(),
-                                210,
+                                cab_col.r(),
+                                cab_col.g(),
+                                cab_col.b(),
+                                if is_disabled { 95 } else { 210 },
                             ),
                         );
                         painter.add(Shape::closed_line(c_pts.clone(), c_stroke));
@@ -1927,27 +2035,27 @@ pub fn draw_cad_viewport(
                     .map(|q| Pos2::new(sx(q[0]), sy(q[1])))
                     .collect();
                 if b_pts.len() >= 3 {
-                    let b_fill = if is_ghost {
+                    let b_fill = if is_ghost || is_disabled {
                         Color32::from_rgba_unmultiplied(
-                            COL_CABINEO.r(),
-                            COL_CABINEO.g(),
-                            COL_CABINEO.b(),
+                            cab_col.r(),
+                            cab_col.g(),
+                            cab_col.b(),
                             10,
                         )
                     } else {
                         Color32::from_rgba_unmultiplied(
-                            COL_CABINEO.r(),
-                            COL_CABINEO.g(),
-                            COL_CABINEO.b(),
+                            cab_col.r(),
+                            cab_col.g(),
+                            cab_col.b(),
                             58,
                         )
                     };
                     draw_filled_concave_poly(&painter, &b_pts, b_fill);
                     if is_ghost {
                         let ghost_col = Color32::from_rgba_unmultiplied(
-                            COL_CABINEO.r(),
-                            COL_CABINEO.g(),
-                            COL_CABINEO.b(),
+                            cab_col.r(),
+                            cab_col.g(),
+                            cab_col.b(),
                             if is_sel { 155 } else { 62 },
                         );
                         draw_dashed_closed_poly(
@@ -1960,7 +2068,7 @@ pub fn draw_cad_viewport(
                     } else {
                         painter.add(Shape::closed_line(
                             b_pts.clone(),
-                            Stroke::new(stroke_w, COL_CABINEO),
+                            Stroke::new(stroke_w, cab_col),
                         ));
                     }
                     bounds = bounds.union(screen_bounds(&b_pts));
@@ -1991,7 +2099,7 @@ pub fn draw_cad_viewport(
                     cfg.saw_blade_thickness,
                     cfg.max_saw_groove_width,
                 );
-                let gcol = if uses_saw { COL_GROOVE } else { COL_MILL };
+                let gcol = assign_tint.unwrap_or(if uses_saw { COL_GROOVE } else { COL_MILL });
 
                 let bar_rect = if (p1.y - p2.y).abs() < 0.5 {
                     Rect::from_min_max(
@@ -2069,9 +2177,10 @@ pub fn draw_cad_viewport(
                 } else {
                     1.2_f32
                 };
+                let mill_col = assign_tint.unwrap_or(COL_MILL);
                 if *informative_only {
                     // Otwór informacyjny (już wycięty w nestingu): traci żółty obrys frezowania i stanowi otwór w formatce.
-                    let info_stroke_col = if is_sel { ACC_2 } else { COL_EDGE };
+                    let info_stroke_col = assign_tint.unwrap_or(if is_sel { ACC_2 } else { COL_EDGE });
                     if let Some((cx, cy, dia)) = *circle {
                         let c = Pos2::new(sx(cx), sy(cy));
                         let r_mm = (dia as f32) * 0.5;
@@ -2099,7 +2208,7 @@ pub fn draw_cad_viewport(
                     let r = (r_mm * scale).max(1.8_f32);
                     if *is_through {
                         painter.circle_filled(c, r, BG_CANVAS);
-                        painter.circle_stroke(c, r, Stroke::new(sw, COL_MILL));
+                        painter.circle_stroke(c, r, Stroke::new(sw, mill_col));
                         let inner_r = (r_mm - 1.5_f32) * scale;
                         if inner_r > 2.5_f32 && r - inner_r > 0.5_f32 {
                             painter.circle_stroke(
@@ -2108,9 +2217,9 @@ pub fn draw_cad_viewport(
                                 Stroke::new(
                                     (scale * 0.45_f32).clamp(0.55_f32, 0.95_f32),
                                     Color32::from_rgba_unmultiplied(
-                                        COL_MILL.r(),
-                                        COL_MILL.g(),
-                                        COL_MILL.b(),
+                                        mill_col.r(),
+                                        mill_col.g(),
+                                        mill_col.b(),
                                         95,
                                     ),
                                 ),
@@ -2122,16 +2231,16 @@ pub fn draw_cad_viewport(
                             c,
                             r,
                             Color32::from_rgba_unmultiplied(
-                                COL_MILL.r(),
-                                COL_MILL.g(),
-                                COL_MILL.b(),
+                                mill_col.r(),
+                                mill_col.g(),
+                                mill_col.b(),
                                 10,
                             ),
                         );
                         let ghost_col = Color32::from_rgba_unmultiplied(
-                            COL_MILL.r(),
-                            COL_MILL.g(),
-                            COL_MILL.b(),
+                            mill_col.r(),
+                            mill_col.g(),
+                            mill_col.b(),
                             if is_sel { 155 } else { 62 },
                         );
                         draw_dashed_circle(&painter, c, r, Stroke::new(sw, ghost_col));
@@ -2140,13 +2249,13 @@ pub fn draw_cad_viewport(
                             c,
                             r,
                             Color32::from_rgba_unmultiplied(
-                                COL_MILL.r(),
-                                COL_MILL.g(),
-                                COL_MILL.b(),
+                                mill_col.r(),
+                                mill_col.g(),
+                                mill_col.b(),
                                 52,
                             ),
                         );
-                        painter.circle_stroke(c, r, Stroke::new(sw, COL_MILL));
+                        painter.circle_stroke(c, r, Stroke::new(sw, mill_col));
                     }
                     Rect::from_center_size(c, Vec2::splat((r + 4.0) * 2.0))
                 } else {
@@ -2157,19 +2266,19 @@ pub fn draw_cad_viewport(
                     if pts.len() >= 3 {
                         if *is_through {
                             draw_filled_concave_poly(&painter, &pts, BG_CANVAS);
-                            painter.add(Shape::closed_line(pts.clone(), Stroke::new(sw, COL_MILL)));
+                            painter.add(Shape::closed_line(pts.clone(), Stroke::new(sw, mill_col)));
                         } else if is_ghost {
                             // Gniazdo frezowane z drugiej strony: przygaszony półprzezroczysty duch + styl przerywany
                             let gfill = Color32::from_rgba_unmultiplied(
-                                COL_MILL.r(),
-                                COL_MILL.g(),
-                                COL_MILL.b(),
+                                mill_col.r(),
+                                mill_col.g(),
+                                mill_col.b(),
                                 10,
                             );
                             let ghost_col = Color32::from_rgba_unmultiplied(
-                                COL_MILL.r(),
-                                COL_MILL.g(),
-                                COL_MILL.b(),
+                                mill_col.r(),
+                                mill_col.g(),
+                                mill_col.b(),
                                 if is_sel { 155 } else { 62 },
                             );
                             draw_filled_concave_poly(&painter, &pts, gfill);
@@ -2182,13 +2291,13 @@ pub fn draw_cad_viewport(
                             );
                         } else {
                             let fill = Color32::from_rgba_unmultiplied(
-                                COL_MILL.r(),
-                                COL_MILL.g(),
-                                COL_MILL.b(),
+                                mill_col.r(),
+                                mill_col.g(),
+                                mill_col.b(),
                                 52,
                             );
                             draw_filled_concave_poly(&painter, &pts, fill);
-                            painter.add(Shape::closed_line(pts.clone(), Stroke::new(sw, COL_MILL)));
+                            painter.add(Shape::closed_line(pts.clone(), Stroke::new(sw, mill_col)));
                         }
                     }
                     screen_bounds(&pts).expand(4.0)
@@ -2197,31 +2306,45 @@ pub fn draw_cad_viewport(
             Operation::ContourCut {
                 chain, scrap_poly, ..
             } => {
-                if scrap_poly.len() >= 3 {
-                    let s_pts: Vec<Pos2> = tessellate_loop(scrap_poly, 8.0)
-                        .iter()
-                        .map(|q| Pos2::new(sx(q[0]), sy(q[1])))
-                        .collect();
-                    draw_filled_concave_poly(
-                        &painter,
-                        &s_pts,
-                        Color32::from_rgba_unmultiplied(
-                            COL_MILL.r(),
-                            COL_MILL.g(),
-                            COL_MILL.b(),
-                            if is_sel { 36 } else { 18 },
-                        ),
-                    );
-                }
+                let show_contour_overlay = !is_parts_csv_stage
+                    || assign_active
+                    || is_disabled
+                    || eff_target == OpTarget::DrillScx;
                 let pts: Vec<Pos2> = tessellate_open_chain(chain, 6.0)
                     .iter()
                     .map(|q| Pos2::new(sx(q[0]), sy(q[1])))
                     .collect();
-                if pts.len() >= 2 {
-                    painter.add(Shape::line(
-                        pts.clone(),
-                        Stroke::new(if is_sel { 2.3_f32 } else { 1.45_f32 }, COL_MILL),
-                    ));
+                if show_contour_overlay {
+                    let ccol = assign_tint.unwrap_or(COL_MILL);
+                    if scrap_poly.len() >= 3 {
+                        let s_pts: Vec<Pos2> = tessellate_loop(scrap_poly, 8.0)
+                            .iter()
+                            .map(|q| Pos2::new(sx(q[0]), sy(q[1])))
+                            .collect();
+                        draw_filled_concave_poly(
+                            &painter,
+                            &s_pts,
+                            Color32::from_rgba_unmultiplied(
+                                ccol.r(),
+                                ccol.g(),
+                                ccol.b(),
+                                if is_sel { 36 } else { 20 },
+                            ),
+                        );
+                    }
+                    if pts.len() >= 2 {
+                        painter.add(Shape::line(
+                            pts.clone(),
+                            Stroke::new(
+                                if is_sel || assign_active {
+                                    2.3_f32
+                                } else {
+                                    1.45_f32
+                                },
+                                ccol,
+                            ),
+                        ));
+                    }
                 }
                 screen_bounds(&pts).expand(5.0)
             }
@@ -2231,7 +2354,7 @@ pub fn draw_cad_viewport(
             is_editable_milling_op(op, cfg.saw_blade_thickness, cfg.max_saw_groove_width);
 
         if is_sel {
-            if editable_mill {
+            if editable_mill && !is_parts_csv_stage && !is_disabled && eff_target == OpTarget::DrillScx {
                 let passes = plan_operation_passes(
                     op,
                     panel,
@@ -2253,7 +2376,9 @@ pub fn draw_cad_viewport(
                 Stroke::new(1.1_f32, Color32::WHITE),
                 StrokeKind::Outside,
             );
-            let sel_lbl = if editable_mill && !is_second_pass && !is_parts_csv_stage {
+            let sel_lbl = if is_disabled {
+                format!("N{:03} · {}  [DEZAKTYWOWANA]", (idx + 1) * 10, kind.short_name())
+            } else if editable_mill && !is_second_pass && !is_parts_csv_stage {
                 format!(
                     "N{:03} · {}  [kliknij ponownie: ścieżka]",
                     (idx + 1) * 10,
@@ -2303,7 +2428,7 @@ pub fn draw_cad_viewport(
         ),
         Vec2::new(BAR_W, CTRL_BTN_H * 4.0),
     );
-    let tool_bar_h = TOOL_BTN * 7.0 + TOOL_SEP_H;
+    let tool_bar_h = TOOL_BTN * 8.0 + TOOL_SEP_H;
     let tool_bar_rect = Rect::from_min_size(
         Pos2::new(
             rect.right() - CTRL_MARGIN - BAR_W,
@@ -2316,19 +2441,25 @@ pub fn draw_cad_viewport(
     });
 
     let mut click_mill_editor_op: Option<usize> = None;
+    let mut click_assign_op: Option<usize> = None;
     if clicked && !pointer_on_ctrl {
         if let Some(op_idx) = vp.hovered_op {
-            let already_selected = *selection == Some(Selection::Op(op_idx));
-            if already_selected
-                && !is_second_pass
-                && !is_parts_csv_stage
-                && panel.operations.get(op_idx).is_some_and(|op| {
-                    is_editable_milling_op(op, cfg.saw_blade_thickness, cfg.max_saw_groove_width)
-                })
-            {
-                click_mill_editor_op = Some(op_idx);
-            } else {
+            if is_parts_csv_stage && vp.active_parts_tool == PartsCanvasTool::AssignOpTarget {
                 *selection = Some(Selection::Op(op_idx));
+                click_assign_op = Some(op_idx);
+            } else {
+                let already_selected = *selection == Some(Selection::Op(op_idx));
+                if already_selected
+                    && !is_second_pass
+                    && !is_parts_csv_stage
+                    && panel.operations.get(op_idx).is_some_and(|op| {
+                        is_editable_milling_op(op, cfg.saw_blade_thickness, cfg.max_saw_groove_width)
+                    })
+                {
+                    click_mill_editor_op = Some(op_idx);
+                } else {
+                    *selection = Some(Selection::Op(op_idx));
+                }
             }
         } else if let Some(edge_face) = vp.hovered_edge {
             *selection = Some(Selection::Edge(edge_face));
@@ -2715,7 +2846,12 @@ pub fn draw_cad_viewport(
         action = tool_action;
     }
     if matches!(action, ViewportAction::None) {
-        if let Some(ed_idx) = click_mill_editor_op {
+        if let Some(assign_idx) = click_assign_op {
+            action = ViewportAction::ApplyOpAssign {
+                op_idx: assign_idx,
+                mode: vp.op_assign_mode,
+            };
+        } else if let Some(ed_idx) = click_mill_editor_op {
             action = ViewportAction::OpenMillEditor(ed_idx);
         }
     }
@@ -2751,7 +2887,12 @@ pub fn draw_cad_viewport(
                     is_editable_milling_op(op, cfg.saw_blade_thickness, cfg.max_saw_groove_width)
                 })
         });
-        if can_edit_hov {
+        if is_parts_csv_stage && vp.active_parts_tool == PartsCanvasTool::AssignOpTarget {
+            ui_kit::set_hint(
+                ui.ctx(),
+                "Kliknij operację: AUTO / NESTING / WIERTARKA / OTWORY / DEZAKTYWUJ (błękitny = Nesting, żółty = Wiertarka, szary = wył.) · Esc: wyjście",
+            );
+        } else if can_edit_hov {
             ui_kit::set_hint(
                 ui.ctx(),
                 "Kliknij ponownie lub PPM: edytuj ścieżkę frezowania · Kółko: zoom do kursora",
@@ -2779,34 +2920,10 @@ pub fn draw_cad_viewport(
                 is_editable_milling_op(op, cfg.saw_blade_thickness, cfg.max_saw_groove_width)
             })
     });
-    let info_ctx_op = vp.ctx_menu_op.and_then(|oi| {
-        if is_second_pass {
-            return None;
-        }
-        match panel.operations.get(oi) {
-            Some(Operation::MillPocket { informative_only, .. }) => Some((oi, *informative_only)),
-            _ => None,
-        }
-    });
     let mut menu_pos = vp.ctx_menu_pos;
     let ctx_clone = ui.ctx().clone();
     show_context_menu(&ctx_clone, "cad_vp_ppm", &mut menu_pos, |m| {
-        if let Some((inf_op, is_inf)) = info_ctx_op {
-            let lbl = if is_inf {
-                "Przywróć frezowanie na Wiertarce (Type=\"3\")"
-            } else {
-                "Wytnij w Nestingu (pomiń frez na Wiertarce)"
-            };
-            if m.item(Some(Icon::Eye), lbl, "", true) {
-                action = ViewportAction::ToggleInformativeCutout(inf_op);
-            }
-            if let Some(ed_op) = editable_ctx_op {
-                if m.item(Some(Icon::Edit), "Edytuj ścieżkę frezu…", "", true) {
-                    action = ViewportAction::OpenMillEditor(ed_op);
-                }
-            }
-            m.separator();
-        } else if let Some(ed_op) = editable_ctx_op {
+        if let Some(ed_op) = editable_ctx_op {
             if m.item(Some(Icon::Edit), "Edytuj ścieżkę frezu…", "", true) {
                 action = ViewportAction::OpenMillEditor(ed_op);
             }
@@ -2848,7 +2965,12 @@ pub fn draw_cad_viewport(
         if let Some(pos) = pointer_pos {
             if let Some(op_idx) = vp.hovered_op {
                 if let Some(op) = panel.operations.get(op_idx) {
-                    let tip = format!("N{:03} · {}", (op_idx + 1) * 10, op);
+                    let dis_tag = if panel.is_op_disabled(op_idx) {
+                        " [DEZAKTYWOWANA]"
+                    } else {
+                        ""
+                    };
+                    let tip = format!("N{:03} · {}{}", (op_idx + 1) * 10, op, dis_tag);
                     draw_tooltip(&painter, pos + Vec2::new(14.0, 14.0), &tip);
                 }
             } else if let Some(edge_face) = vp.hovered_edge {
@@ -3916,7 +4038,7 @@ fn triangulate_concave_poly(raw_pts: &[Pos2]) -> (Vec<Pos2>, Vec<[u32; 3]>) {
 }
 
 /// Wypełnia dowolny wielokąt prosty (w tym wklęsły: wycięcia narożne R20, komory Cabineo, fasolki) metodą ear-clipping.
-fn draw_filled_concave_poly(painter: &egui::Painter, raw_pts: &[Pos2], fill: Color32) {
+pub(crate) fn draw_filled_concave_poly(painter: &egui::Painter, raw_pts: &[Pos2], fill: Color32) {
     let (pts, tris) = triangulate_concave_poly(raw_pts);
     if tris.is_empty() {
         return;
@@ -5161,8 +5283,8 @@ fn draw_floating_parts_tools_right(
         _ => "Przekroje X/Y: Brak (strony ze skosem zawsze widoczne) · kliknij, aby włączyć Górny (X-Z)",
     };
 
-    // Delikatna pozioma kreska rozdzielająca narzędzia (0..5) od widoków/warstw (5..7)
-    let sep_y = bar_rect.top() + 5.0 * btn_h + sep_h * 0.5;
+    // Delikatna pozioma kreska rozdzielająca narzędzia (0..6) od widoków/warstw (6..8)
+    let sep_y = bar_rect.top() + 6.0 * btn_h + sep_h * 0.5;
     painter.line_segment(
         [
             Pos2::new(bar_rect.left() + 6.0, sep_y),
@@ -5171,8 +5293,8 @@ fn draw_floating_parts_tools_right(
         Stroke::new(1.0_f32, LINE_2),
     );
 
-    for idx in 0..7usize {
-        let y_off = if idx < 5 {
+    for idx in 0..8usize {
+        let y_off = if idx < 6 {
             (idx as f32) * btn_h
         } else {
             (idx as f32) * btn_h + sep_h
@@ -5213,6 +5335,12 @@ fn draw_floating_parts_tools_right(
                 Color32::from_rgb(56, 189, 248),
             ),
             5 => (
+                "parts_tool_op_assign",
+                "Narzędzie Operacje (AUTO / NESTING / WIERTARKA / OTWORY / DEZAKTYWUJ): kliknij otwór lub obróbkę",
+                vp.active_parts_tool == PartsCanvasTool::AssignOpTarget,
+                COL_OP_TOOL,
+            ),
+            6 => (
                 "parts_tool_side_profile_3state",
                 side_tip,
                 side_profile_cycle_state > 0,
@@ -5326,6 +5454,35 @@ fn draw_floating_parts_tools_right(
                 painter.line_segment([icon_pt(c, 9.5, 15.0), icon_pt(c, 16.0, 8.5)], s);
             }
             5 => {
+                // Operacje — Wariant B3 (Frez w gnieździe, 24×24, 1.5px)
+                painter.add(Shape::closed_line(
+                    vec![
+                        icon_pt(c, 9.2, 3.2),
+                        icon_pt(c, 14.8, 3.2),
+                        icon_pt(c, 14.8, 7.8),
+                        icon_pt(c, 13.8, 14.0),
+                        icon_pt(c, 10.2, 14.0),
+                        icon_pt(c, 9.2, 7.8),
+                    ],
+                    s,
+                ));
+                painter.line_segment([icon_pt(c, 9.4, 7.8), icon_pt(c, 14.6, 9.6)], s);
+                painter.line_segment([icon_pt(c, 9.9, 11.0), icon_pt(c, 14.1, 12.4)], s);
+                painter.add(Shape::closed_line(
+                    vec![
+                        icon_pt(c, 3.5, 13.0),
+                        icon_pt(c, 8.0, 13.0),
+                        icon_pt(c, 8.0, 16.5),
+                        icon_pt(c, 16.0, 16.5),
+                        icon_pt(c, 16.0, 13.0),
+                        icon_pt(c, 20.5, 13.0),
+                        icon_pt(c, 20.5, 19.5),
+                        icon_pt(c, 3.5, 19.5),
+                    ],
+                    s,
+                ));
+            }
+            6 => {
                 // Przekroje X/Y — wyraźny odstęp między formatką a przekrojami; aktywny widok jest wypełniony
                 let panel_r = icon_rect(c, 10.0, 10.0, 10.5, 10.5);
                 let top_r = icon_rect(c, 10.0, 3.0, 10.5, 3.0);
@@ -5359,7 +5516,7 @@ fn draw_floating_parts_tools_right(
             }
         }
 
-        if idx > 0 && idx != 5 {
+        if idx > 0 && idx != 6 {
             painter.line_segment(
                 [Pos2::new(r.left(), r.top()), Pos2::new(r.right(), r.top())],
                 Stroke::new(1.0_f32, LINE),
@@ -5406,6 +5563,14 @@ fn draw_floating_parts_tools_right(
                         };
                 }
                 5 => {
+                    vp.active_parts_tool =
+                        if vp.active_parts_tool == PartsCanvasTool::AssignOpTarget {
+                            PartsCanvasTool::Select
+                        } else {
+                            PartsCanvasTool::AssignOpTarget
+                        };
+                }
+                6 => {
                     action = ViewportAction::CycleSideProfileView;
                 }
                 _ => {
@@ -5426,6 +5591,7 @@ fn draw_floating_parts_tools_right(
             PartsCanvasTool::AddSlantStrip => ("Listwa LST", Color32::from_rgb(0x9a, 0xa7, 0xb2)),
             PartsCanvasTool::AddBevel => ("Zacięcie", Color32::from_rgb(245, 158, 11)),
             PartsCanvasTool::ToggleSurfaceFace => ("Strona płyty", Color32::from_rgb(56, 189, 248)),
+            PartsCanvasTool::AssignOpTarget => ("Operacje", COL_OP_TOOL),
             PartsCanvasTool::Select => ("", ACC_2),
         };
 
@@ -5442,18 +5608,22 @@ fn draw_floating_parts_tools_right(
             let hov = resp.hovered();
             let p = ui.painter();
 
-            let bg = if active || down {
-                Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 56)
-            } else if hov {
-                Color32::from_rgb(32, 36, 42)
+            if active || down {
+                p.rect_filled(
+                    r,
+                    0.0_f32,
+                    Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 20),
+                );
+                p.rect_stroke(r, 0.0_f32, Stroke::new(1.0_f32, acc), StrokeKind::Inside);
             } else {
-                Color32::TRANSPARENT
-            };
-            if bg != Color32::TRANSPARENT {
-                p.rect_filled(r, 0.0_f32, bg);
+                if hov {
+                    p.rect_filled(r, 0.0_f32, Color32::from_rgb(28, 32, 38));
+                }
+                p.line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0_f32, LINE));
             }
-            p.line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0_f32, LINE));
-            let fg = if active || down || hov {
+            let fg = if active || down {
+                acc
+            } else if hov {
                 Color32::WHITE
             } else {
                 TX_2
@@ -5488,11 +5658,13 @@ fn draw_floating_parts_tools_right(
                             p.rect_filled(
                                 title_r,
                                 0.0_f32,
-                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44),
+                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 20),
                             );
-                            p.line_segment(
-                                [title_r.right_top(), title_r.right_bottom()],
-                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110)),
+                            p.rect_stroke(
+                                title_r,
+                                0.0_f32,
+                                Stroke::new(1.0_f32, accent),
+                                StrokeKind::Inside,
                             );
                             p.text(
                                 title_r.center(),
@@ -5633,6 +5805,25 @@ fn draw_floating_parts_tools_right(
                                             let on = surface_face == sf;
                                             if hud_seg_btn(ui, lbl, lbl, on, accent) {
                                                 action = ViewportAction::SetSurfaceFace(sf);
+                                            }
+                                        }
+                                    }
+                                    PartsCanvasTool::AssignOpTarget => {
+                                        for (lbl, mode) in [
+                                            ("AUTO", OpAssignMode::Auto),
+                                            ("NESTING", OpAssignMode::Nesting),
+                                            ("WIERTARKA", OpAssignMode::DrillScx),
+                                            ("OTWORY", OpAssignMode::Holes),
+                                            ("DEZAKTYWUJ", OpAssignMode::Disable),
+                                        ] {
+                                            let on = vp.op_assign_mode == mode;
+                                            let btn_acc = if mode == OpAssignMode::Disable {
+                                                Color32::from_rgb(248, 113, 113)
+                                            } else {
+                                                accent
+                                            };
+                                            if hud_seg_btn(ui, lbl, lbl, on, btn_acc) {
+                                                vp.op_assign_mode = mode;
                                             }
                                         }
                                     }

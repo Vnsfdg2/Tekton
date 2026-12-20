@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -350,6 +351,22 @@ impl MillPathConfig {
     }
 }
 
+/// Furtka w kodzie dla przyszłego drugiego frezu na nestingu: gdy `true`, `LamelloP14` na `Face 5`
+/// będzie można ręcznie przełączyć na `NESTING`.
+pub const ALLOW_FACE5_LAMELLO_IN_NESTING: bool = false;
+
+/// Docelowa maszyna przypisana ręcznie (lub automatycznie) do operacji technologicznej.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OpTarget {
+    /// Aktualne automatyczne reguły Tektona (dla `ContourCut` domyślnie `Nesting`).
+    #[default]
+    Auto,
+    /// Wykonanie w Nestingu (`DXF`/`CIX`), pominięte w `.SCX` (`Wiertarka`).
+    Nesting,
+    /// Wykonanie na Wiertarce (`.SCX`), w `DXF`/`CIX` ewentualnie łatane do prostokąta (`ContourCut`).
+    DrillScx,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Operation {
     /// Type="1" - horizontal drilling (Face 1..4)
@@ -369,6 +386,11 @@ pub enum Operation {
         diameter: f64,
         depth: f64,
         is_through: bool,
+        #[serde(default)]
+        target: OpTarget,
+        /// Przełącznik narzędzia `OTWORY` (dla Ø ≥ 12.5 mm): `true` traktuje otwór jako żółte frezowanie kieszeniowe.
+        #[serde(default)]
+        mill_as_pocket: bool,
     },
     /// Type="1002" - Lamello P14
     LamelloP14 {
@@ -413,6 +435,8 @@ pub enum Operation {
         is_rabbet: bool,
         prefer_saw: bool,
         mill_config: MillPathConfig,
+        #[serde(default)]
+        target: OpTarget,
     },
     /// Frezowanie wewnętrzne (`Type="3"`): duże okrągłe otwory (np. Ø60), okienka przelotowe oraz gniazda nieprzelotowe (domyślnie `Pocket="1"` na trociny)
     MillPocket {
@@ -426,9 +450,12 @@ pub enum Operation {
         /// a jedynie otwór informacyjny w `<Outline>` (szczelina `0.01 mm`) oraz w podglądzie CAD.
         #[serde(default)]
         informative_only: bool,
+        #[serde(default)]
+        target: OpTarget,
     },
     /// Frezowanie podcięcia w konturze zewnętrznym (`<Outline>`): wycięcia narożne L, zaokrąglenia naroży, podcięcia cokołowe i wcięcia U
-    /// (domyślnie chroni naklejone obrzeże przez podział ścieżki XY na oba wrzeciona: F5 Góra + F6 Dół)
+    /// Domyślnie (`OpTarget::Auto`) wycinane jest w Nestingu (`KONTUR`); po przestawieniu na `DrillScx`
+    /// w DXF/CIX krawędź łatana jest do prostokąta z otwartą linią podglądu, a SCX generuje `Type="3"`.
     ContourCut {
         /// Otwarty łańcuch wierzchołków podcięcia od punktu A (na krawędzi `entry_edge_face`) do punktu B (na `exit_edge_face`),
         /// zorientowany tak, że właściwa formatka leży po PRAWEJ stronie idąc od A do B, a odcinany odpad po LEWEJ.
@@ -437,7 +464,171 @@ pub enum Operation {
         exit_edge_face: u8,
         scrap_poly: Vec<Point2>,
         mill_config: MillPathConfig,
+        #[serde(default)]
+        target: OpTarget,
     },
+}
+
+impl Operation {
+    /// Zwraca aktualne jawne przypisanie maszyny (`Auto` / `Nesting` / `DrillScx`).
+    pub fn op_target(&self) -> OpTarget {
+        match self {
+            Self::VerticalDrill { target, .. }
+            | Self::Groove { target, .. }
+            | Self::ContourCut { target, .. } => *target,
+            Self::MillPocket {
+                target,
+                informative_only,
+                ..
+            } => {
+                if *target != OpTarget::Auto {
+                    *target
+                } else if *informative_only {
+                    OpTarget::Nesting
+                } else {
+                    OpTarget::Auto
+                }
+            }
+            Self::HorizontalDrill { .. }
+            | Self::LamelloP14 { .. }
+            | Self::LamelloCabineo { .. } => OpTarget::Auto,
+        }
+    }
+
+    /// Zwraca efektywną maszynę (`Nesting` lub `DrillScx`) po zastosowaniu reguł `Auto`.
+    pub fn effective_op_target(&self) -> OpTarget {
+        match self {
+            Self::ContourCut { target, .. } => match target {
+                OpTarget::DrillScx => OpTarget::DrillScx,
+                OpTarget::Auto | OpTarget::Nesting => OpTarget::Nesting,
+            },
+            Self::MillPocket {
+                target,
+                informative_only,
+                ..
+            } => match target {
+                OpTarget::Nesting => OpTarget::Nesting,
+                OpTarget::DrillScx => OpTarget::DrillScx,
+                OpTarget::Auto => {
+                    if *informative_only {
+                        OpTarget::Nesting
+                    } else {
+                        OpTarget::DrillScx
+                    }
+                }
+            },
+            Self::Groove { target, .. } => match target {
+                OpTarget::Nesting => OpTarget::Nesting,
+                OpTarget::Auto | OpTarget::DrillScx => OpTarget::DrillScx,
+            },
+            Self::VerticalDrill {
+                target,
+                face,
+                is_through,
+                ..
+            } => match target {
+                OpTarget::Nesting => OpTarget::Nesting,
+                OpTarget::DrillScx => OpTarget::DrillScx,
+                OpTarget::Auto => {
+                    if *is_through || *face != 6 {
+                        OpTarget::Nesting
+                    } else {
+                        OpTarget::DrillScx
+                    }
+                }
+            },
+            Self::HorizontalDrill { .. }
+            | Self::LamelloP14 { .. }
+            | Self::LamelloCabineo { .. } => OpTarget::DrillScx,
+        }
+    }
+
+    /// Czy tę operację wolno ręcznie przypisać do `NESTING` (DXF/CIX).
+    pub fn can_assign_nesting(&self) -> Result<(), &'static str> {
+        match self {
+            Self::HorizontalDrill { .. } => {
+                Err("Otwór boczny można wykonać wyłącznie na Wiertarce.")
+            }
+            Self::LamelloP14 { face, .. } => {
+                if *face <= 4 {
+                    Err("Lamello w krawędzi można wykonać wyłącznie na Wiertarce.")
+                } else if *face == 5 {
+                    if ALLOW_FACE5_LAMELLO_IN_NESTING {
+                        Ok(())
+                    } else {
+                        Err("Lamello na górnej powierzchni (Face 5) jest tymczasowo zablokowane dla Nestingu.")
+                    }
+                } else {
+                    Err("Lamello od spodu (Face 6) można wykonać wyłącznie na Wiertarce.")
+                }
+            }
+            Self::LamelloCabineo { face, .. } => {
+                if *face == 6 {
+                    Err("Cabineo od spodu (Face 6) wymaga Wiertarki.")
+                } else if ALLOW_FACE5_LAMELLO_IN_NESTING {
+                    Ok(())
+                } else {
+                    Err("Złączki Cabineo w Nestingu są tymczasowo zablokowane.")
+                }
+            }
+            Self::VerticalDrill {
+                face, is_through, ..
+            }
+            | Self::MillPocket {
+                face, is_through, ..
+            } => {
+                if !*is_through && *face == 6 {
+                    Err("Ślepa operacja od spodu (Face 6) nie może iść w jednostronny Nesting.")
+                } else {
+                    Ok(())
+                }
+            }
+            Self::Groove { face, .. } => {
+                if *face == 6 {
+                    Err("Rowek od spodu (Face 6) nie może iść w jednostronny Nesting.")
+                } else {
+                    Ok(())
+                }
+            }
+            Self::ContourCut { .. } => Ok(()),
+        }
+    }
+
+    /// Czy przycisk `OTWORY` (toggle wiercenie ↔ żółte frezowanie) działa na tę operację.
+    pub fn can_toggle_hole_to_mill(&self) -> bool {
+        matches!(self, Self::VerticalDrill { diameter, .. } if *diameter >= 12.5 - 0.01)
+    }
+
+    /// Czy operacja jest traktowana jako frezowanie kieszeniowe w podglądzie / DXF.
+    pub fn is_hole_milled(&self) -> bool {
+        matches!(
+            self,
+            Self::VerticalDrill {
+                mill_as_pocket: true,
+                ..
+            }
+        )
+    }
+
+    /// Ustawia przypisanie maszyny (`target`) i utrzymuje zgodność `informative_only` dla `MillPocket`.
+    pub fn set_op_target(&mut self, next: OpTarget) {
+        match self {
+            Self::VerticalDrill { target, .. }
+            | Self::Groove { target, .. }
+            | Self::ContourCut { target, .. } => *target = next,
+            Self::MillPocket {
+                target,
+                informative_only,
+                ..
+            } => {
+                *target = next;
+                *informative_only = next == OpTarget::Nesting;
+            }
+            Self::HorizontalDrill { .. }
+            | Self::LamelloP14 { .. }
+            | Self::LamelloCabineo { .. } => {}
+        }
+    }
 }
 
 /// Sprawdza, czy szerokość nutowania / wręgu mieści się w zakresie obsługiwanym przez tarczę piły (`4..=12 mm`).
@@ -642,16 +833,31 @@ pub fn classify_panel_route(panel: &PanelProgram) -> MachiningRoute {
     let mut has_pocket_f5 = false;
     let mut has_pocket_f6 = false;
 
-    for op in &panel.operations {
+    for (idx, op) in panel.operations.iter().enumerate() {
+        if panel.is_op_disabled(idx) {
+            continue;
+        }
         match op {
             Operation::HorizontalDrill { .. }
             | Operation::LamelloP14 { .. }
-            | Operation::LamelloCabineo { .. }
-            | Operation::Groove { .. } => return MachiningRoute::DrillMachine,
+            | Operation::LamelloCabineo { .. } => return MachiningRoute::DrillMachine,
+            Operation::Groove { target, .. } => {
+                if *target != OpTarget::Nesting {
+                    return MachiningRoute::DrillMachine;
+                }
+            }
             Operation::VerticalDrill {
-                face, is_through, ..
+                face,
+                is_through,
+                target,
+                ..
             } => {
-                if *is_through {
+                if *target == OpTarget::DrillScx {
+                    return MachiningRoute::DrillMachine;
+                }
+                if *target == OpTarget::Nesting {
+                    has_vdrill_through = true;
+                } else if *is_through {
                     has_vdrill_through = true;
                 } else if *face == 6 {
                     has_vdrill_f6 = true;
@@ -663,9 +869,14 @@ pub fn classify_panel_route(panel: &PanelProgram) -> MachiningRoute {
                 face,
                 is_through,
                 informative_only,
+                target,
                 ..
             } => {
-                if !*is_through && !*informative_only {
+                if *target == OpTarget::DrillScx {
+                    return MachiningRoute::DrillMachine;
+                }
+                let is_nest = *target == OpTarget::Nesting || *informative_only;
+                if !*is_through && !is_nest {
                     if *face == 6 {
                         has_pocket_f6 = true;
                     } else {
@@ -673,7 +884,11 @@ pub fn classify_panel_route(panel: &PanelProgram) -> MachiningRoute {
                     }
                 }
             }
-            Operation::ContourCut { .. } => {}
+            Operation::ContourCut { target, .. } => {
+                if *target == OpTarget::DrillScx {
+                    return MachiningRoute::DrillMachine;
+                }
+            }
         }
     }
 
@@ -702,6 +917,31 @@ pub struct PanelProgram {
     pub edges: EdgeBanding,
     pub warnings: Vec<String>,
     pub flipped_top_bottom: bool,
+    /// Indeksy operacji z `operations` całkowicie dezaktywowanych przez użytkownika
+    /// (wyszarzone na podglądzie, pomijane w SCX/DXF/CIX/klasyfikacji tras, zapisywane w `.tek-part`).
+    #[serde(default)]
+    pub disabled_ops: BTreeSet<usize>,
+}
+
+impl PanelProgram {
+    pub fn is_op_disabled(&self, idx: usize) -> bool {
+        self.disabled_ops.contains(&idx)
+    }
+
+    pub fn set_op_disabled(&mut self, idx: usize, disabled: bool) {
+        if disabled {
+            self.disabled_ops.insert(idx);
+        } else {
+            self.disabled_ops.remove(&idx);
+        }
+    }
+
+    pub fn disabled_ops_count(&self) -> usize {
+        self.disabled_ops
+            .iter()
+            .filter(|&&i| i < self.operations.len())
+            .count()
+    }
 }
 
 impl fmt::Display for Operation {
@@ -725,6 +965,7 @@ impl fmt::Display for Operation {
                 diameter,
                 depth,
                 is_through,
+                ..
             } => write!(
                 f,
                 "V-Drill F{face} Ø{diameter:.1} d={depth:.2}{} @ ({x:.2}, {y:.2})",
@@ -824,5 +1065,152 @@ impl fmt::Display for Operation {
                 chain.len()
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod op_target_tests {
+    use super::*;
+
+    fn base_panel(ops: Vec<Operation>) -> PanelProgram {
+        PanelProgram {
+            id: "T".into(),
+            name: "TEST".into(),
+            length: 600.0,
+            width: 400.0,
+            thickness: 18.0,
+            material: None,
+            grain: GrainDirection::None,
+            outline: vec![],
+            operations: ops,
+            edges: EdgeBanding::default(),
+            warnings: vec![],
+            flipped_top_bottom: false,
+            disabled_ops: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn contour_cut_auto_defaults_to_nesting_and_one_drill_scx_elevates_route() {
+        let mk_cut = |target| Operation::ContourCut {
+            chain: vec![Point2::new(0.0, 40.0), Point2::new(40.0, 0.0)],
+            entry_edge_face: 4,
+            exit_edge_face: 1,
+            scrap_poly: vec![],
+            mill_config: MillPathConfig::default(),
+            target,
+        };
+        let p_auto = base_panel(vec![mk_cut(OpTarget::Auto), mk_cut(OpTarget::Auto)]);
+        assert_eq!(p_auto.operations[0].effective_op_target(), OpTarget::Nesting);
+        assert_eq!(classify_panel_route(&p_auto), MachiningRoute::CutOnly);
+
+        let p_drill = base_panel(vec![mk_cut(OpTarget::Auto), mk_cut(OpTarget::DrillScx)]);
+        assert_eq!(classify_panel_route(&p_drill), MachiningRoute::DrillMachine);
+    }
+
+    #[test]
+    fn can_assign_nesting_and_holes_rules() {
+        let h_drill = Operation::HorizontalDrill {
+            face: 1,
+            x: 100.0,
+            y: 0.0,
+            z: 9.0,
+            diameter: 8.0,
+            depth: 30.0,
+        };
+        assert!(h_drill.can_assign_nesting().is_err());
+
+        let lam_edge = Operation::LamelloP14 {
+            face: 1,
+            direction: 'X',
+            x: 100.0,
+            y: 0.0,
+            z: 9.0,
+            length: 66.0,
+            width: 9.8,
+            max_depth: 14.0,
+        };
+        assert!(lam_edge.can_assign_nesting().is_err());
+
+        let lam_f5 = Operation::LamelloP14 {
+            face: 5,
+            direction: 'X',
+            x: 100.0,
+            y: 100.0,
+            z: 18.0,
+            length: 66.0,
+            width: 9.8,
+            max_depth: 14.0,
+        };
+        assert_eq!(lam_f5.can_assign_nesting().is_ok(), ALLOW_FACE5_LAMELLO_IN_NESTING);
+
+        let v_f6_blind = Operation::VerticalDrill {
+            face: 6,
+            x: 100.0,
+            y: 100.0,
+            diameter: 15.0,
+            depth: 12.0,
+            is_through: false,
+            target: OpTarget::Auto,
+            mill_as_pocket: false,
+        };
+        assert!(v_f6_blind.can_assign_nesting().is_err());
+        assert!(v_f6_blind.can_toggle_hole_to_mill());
+
+        let v_small = Operation::VerticalDrill {
+            face: 5,
+            x: 100.0,
+            y: 100.0,
+            diameter: 12.0,
+            depth: 12.0,
+            is_through: false,
+            target: OpTarget::Auto,
+            mill_as_pocket: false,
+        };
+        assert!(v_small.can_assign_nesting().is_ok());
+        assert!(!v_small.can_toggle_hole_to_mill());
+
+        let v_12_5 = Operation::VerticalDrill {
+            face: 5,
+            x: 100.0,
+            y: 100.0,
+            diameter: 12.5,
+            depth: 18.0,
+            is_through: true,
+            target: OpTarget::Auto,
+            mill_as_pocket: false,
+        };
+        assert!(v_12_5.can_toggle_hole_to_mill());
+    }
+
+    #[test]
+    fn disabled_ops_are_ignored_by_route_classifier() {
+        let mut p = base_panel(vec![
+            Operation::HorizontalDrill {
+                face: 1,
+                x: 100.0,
+                y: 0.0,
+                z: 9.0,
+                diameter: 8.0,
+                depth: 30.0,
+            },
+            Operation::VerticalDrill {
+                face: 5,
+                x: 200.0,
+                y: 100.0,
+                diameter: 5.0,
+                depth: 12.0,
+                is_through: false,
+                target: OpTarget::Auto,
+                mill_as_pocket: false,
+            },
+        ]);
+        assert_eq!(classify_panel_route(&p), MachiningRoute::DrillMachine);
+        p.set_op_disabled(0, true);
+        assert_eq!(classify_panel_route(&p), MachiningRoute::NestingDrill);
+        assert_eq!(p.disabled_ops_count(), 1);
+        p.set_op_disabled(1, true);
+        assert_eq!(classify_panel_route(&p), MachiningRoute::CutOnly);
+        assert_eq!(p.disabled_ops_count(), 2);
     }
 }

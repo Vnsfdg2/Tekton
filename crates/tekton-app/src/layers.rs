@@ -54,7 +54,7 @@ impl Layer {
             Layer::Bevel => Color32::from_rgb(0xf5, 0x9e, 0x0b),     // żółty (zacięcia)
             Layer::Allowance => Color32::from_rgb(0xc0, 0x84, 0xfc), // fioletowy (naddatki)
             Layer::Strip => Color32::from_rgb(0x9a, 0xa7, 0xb2),     // stalowo-błękitny neutralny (listwy)
-            Layer::Machining => Color32::from_rgb(0x4a, 0xde, 0x80), // jasny zielony (obróbki)
+            Layer::Machining => Color32::from_rgb(0x95, 0xd6, 0x24), // limonkowy (obróbki)
             Layer::Dims => Color32::from_rgb(0x73, 0x7c, 0x88),      // szary (wymiary)
         }
     }

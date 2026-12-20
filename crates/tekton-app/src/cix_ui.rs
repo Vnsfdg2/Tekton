@@ -7,8 +7,6 @@
 //! - kwadratowe ikony w prawym dolnym rogu płótna na widoki rozkroju i tryb ręcznej edycji wejścia.
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::PathBuf;
 
 use egui::{
     Align, Align2, Color32, FontId, Frame, Key, Layout, Margin, Pos2, Rect, ScrollArea, Sense,
@@ -20,7 +18,6 @@ use tekton_core::cix_planner::{
 };
 use tekton_core::cix_writer::{
     CixExportOptions, CixMaterialPreset, CixSheetOpsSummary, extract_sheet_cix_ops,
-    render_sheet_cix,
 };
 use tekton_core::config::AppConfig;
 use tekton_core::nesting::{NestInputPart, NestResult, NestedSheet};
@@ -192,147 +189,6 @@ impl CixCutState {
             }
         }
     }
-
-    pub fn export_cix_dialog(
-        &mut self,
-        result: &NestResult,
-        inputs: &[NestInputPart],
-        cfg: &AppConfig,
-        single_sheet_idx: Option<usize>,
-    ) -> Option<Result<String, String>> {
-        if result.sheets.is_empty() {
-            return Some(Err("Brak ułożonych arkuszy do wyeksportowania do .CIX".to_string()));
-        }
-        let mut dlg = rfd::FileDialog::new().set_title(if single_sheet_idx.is_some() {
-            "Wybierz folder docelowy dla pliku Biesse .CIX (aktywna płyta)"
-        } else {
-            "Wybierz folder docelowy dla plików Biesse .CIX (wszystkie płyty)"
-        });
-        if !cfg.default_save_dir.trim().is_empty() {
-            dlg = dlg.set_directory(&cfg.default_save_dir);
-        } else if !cfg.default_open_dir.trim().is_empty() {
-            dlg = dlg.set_directory(&cfg.default_open_dir);
-        }
-        let folder: PathBuf = dlg.pick_folder()?;
-
-        let opts = CixExportOptions::from_app_config(cfg);
-        let prefix_raw = if cfg.nest_export_prefix.trim().is_empty() {
-            "ARKUSZ"
-        } else {
-            cfg.nest_export_prefix.trim()
-        };
-        let prefix = {
-            let p = sanitize_cix_ascii_token(prefix_raw);
-            if p.is_empty() {
-                "ARKUSZ".to_string()
-            } else {
-                p
-            }
-        };
-
-        let indices: Vec<usize> = match single_sheet_idx {
-            Some(i) if i < result.sheets.len() => vec![i],
-            _ => (0..result.sheets.len()).collect(),
-        };
-
-        let mut saved = 0usize;
-        let mut total_drills = 0usize;
-        let mut total_grooves = 0usize;
-        let mut total_cutouts = 0usize;
-        let mut total_warnings = 0usize;
-
-        for idx in indices {
-            let sheet = &result.sheets[idx];
-            self.ensure_plan_for_sheet(idx, sheet, inputs, cfg);
-            let Some(plan) = self.plans.get(&idx) else {
-                continue;
-            };
-            let (cix_text, summary) = render_sheet_cix(sheet, inputs, plan, &opts);
-            let mat_clean = sanitize_cix_ascii_token(&sheet.material_group);
-            let fname = if mat_clean.is_empty() {
-                format!("{prefix}_{:02}.cix", idx + 1)
-            } else {
-                format!("{prefix}_{:02}_{mat_clean}.cix", idx + 1)
-            };
-            let path = folder.join(fname);
-            if let Err(e) = fs::write(&path, cix_text.as_bytes()) {
-                return Some(Err(format!("Błąd zapisu '{}': {e}", path.display())));
-            }
-            saved += 1;
-            total_drills += summary.drills.len();
-            total_grooves += summary.grooves.len();
-            total_cutouts += summary.cutouts.len();
-            total_warnings += summary.warnings.len();
-        }
-
-        let warn_suffix = if total_warnings > 0 {
-            format!(" · UWAGA: {total_warnings} ostrzeżeń wierteł")
-        } else {
-            String::new()
-        };
-        Some(Ok(format!(
-            "Zapisano {saved} plik(ów) .CIX ({total_cutouts} rozkrojów, {total_drills} wierceń, {total_grooves} rowków){warn_suffix} w {}",
-            folder.display()
-        )))
-    }
-}
-
-/// Filtruje fragment nazwy pliku `.CIX` do czystego ASCII (`A-Z`, `a-z`, `0-9`, `-`, `_`)
-/// wymaganego przez maszyny Biesse: zamienia polskie słowo `Płyta` na `Board`,
-/// transliteruje znaki diakrytyczne oraz redukuje powtarzające się podkreślenia.
-fn sanitize_cix_ascii_token(raw: &str) -> String {
-    let mut text = raw.to_string();
-    for pat in ["Płyta", "płyta", "PŁYTA", "Plyta", "plyta", "PLYTA"] {
-        text = text.replace(pat, "Board");
-    }
-
-    let mut out = String::with_capacity(text.len());
-    let mut prev_underscore = false;
-    for ch in text.chars() {
-        let mapped: &str = match ch {
-            'ą' => "a",
-            'ć' => "c",
-            'ę' => "e",
-            'ł' => "l",
-            'ń' => "n",
-            'ó' => "o",
-            'ś' => "s",
-            'ź' | 'ż' => "z",
-            'Ą' => "A",
-            'Ć' => "C",
-            'Ę' => "E",
-            'Ł' => "L",
-            'Ń' => "N",
-            'Ó' => "O",
-            'Ś' => "S",
-            'Ź' | 'Ż' => "Z",
-            'ä' | 'á' | 'à' | 'â' => "a",
-            'ö' | 'ô' | 'ò' => "o",
-            'ü' | 'ú' | 'ù' | 'û' => "u",
-            'é' | 'è' | 'ê' | 'ë' => "e",
-            'Ä' | 'Á' | 'À' | 'Â' => "A",
-            'Ö' | 'Ô' | 'Ò' => "O",
-            'Ü' | 'Ú' | 'Ù' | 'Û' => "U",
-            'É' | 'È' | 'Ê' | 'Ë' => "E",
-            'ß' => "ss",
-            c if c.is_ascii_alphanumeric() || c == '-' => {
-                out.push(c);
-                prev_underscore = false;
-                continue;
-            }
-            _ => "_",
-        };
-        if mapped == "_" {
-            if !prev_underscore && !out.is_empty() {
-                out.push('_');
-                prev_underscore = true;
-            }
-        } else {
-            out.push_str(mapped);
-            prev_underscore = false;
-        }
-    }
-    out.trim_matches(|c| c == '_' || c == '-').to_string()
 }
 
 fn class_color(cls: PartCutClass) -> Color32 {
