@@ -286,8 +286,8 @@ impl Default for AppConfig {
 
             nest_sheet_length: 2800.0,
             nest_sheet_width: 2070.0,
-            nest_trim_mm: 15.0,
-            nest_kerf_mm: 12.5,
+            nest_trim_mm: 10.0,
+            nest_kerf_mm: 14.0,
             nest_time_secs: 15,
             nest_engine_mode: "sparrow".to_string(),
             nest_rotation_mode: "grain".to_string(),
@@ -312,7 +312,7 @@ impl Default for AppConfig {
             nest_export_biesse_labels: true,
             nest_biesse_base_dir: r"C:\WNC\home\d_xnc\p_p\prog\bNest".to_string(),
             nest_biesse_label_name: "ACRON_01".to_string(),
-            nest_biesse_layout_name: "ACRON_2".to_string(),
+            nest_biesse_layout_name: "ACRON_3".to_string(),
             sticker_bar_thickness_px: 12,
             material_strip_words: "w kolorze, kolor, decor, dekor, płyta, wiórowa, laminowana, meblowa, kronospan, egger, swiss krono".to_string(),
             sticker_bar_offset_px: 6,
@@ -1098,12 +1098,12 @@ impl AppConfig {
                 }
                 "nest_trim_mm" => {
                     if let Ok(n) = val.parse::<f64>() {
-                        cfg.nest_trim_mm = n.max(15.0);
+                        cfg.nest_trim_mm = n.max(10.0);
                     }
                 }
                 "nest_kerf_mm" => {
                     if let Ok(n) = val.parse::<f64>() {
-                        cfg.nest_kerf_mm = n.max(12.5);
+                        cfg.nest_kerf_mm = n.max(14.0);
                     }
                 }
                 "nest_time_secs" => {

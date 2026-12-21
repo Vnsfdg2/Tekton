@@ -641,4 +641,21 @@ mod tests {
         assert_eq!(pat.extract(names[0]), "03-01");
         assert_eq!(pat.extract(names[2]), "04-01");
     }
+
+    #[test]
+    fn detects_s05_drawer_long_solidcraft_names() {
+        let names = [
+            "S05_702_drawer_02_back_vbox_slim_500_h210_18x200x577.step",
+            "S05_703_drawer_03_bottom_vbox_slim_500_h95_18x476x589.step",
+            "S05_09_drawer_01_bottom_vbox_slim_500_h210_18x476x589.step",
+            "S05_10_drawer_01_back_vbox_slim_500_h210_18x200x577.step",
+            "S05_701_drawer_02_bottom_vbox_slim_500_h210_18x476x589.step",
+        ];
+        let pat = detect_batch_code_pattern(&names);
+        assert_eq!(pat.extract(names[0]), "S05_702");
+        assert_eq!(pat.extract(names[1]), "S05_703");
+        assert_eq!(pat.extract(names[2]), "S05_09");
+        assert_eq!(pat.extract(names[3]), "S05_10");
+        assert_eq!(pat.extract(names[4]), "S05_701");
+    }
 }

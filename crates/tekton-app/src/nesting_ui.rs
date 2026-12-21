@@ -837,7 +837,7 @@ impl NestingUiState {
         if let Some(sheet) = res.sheets.get_mut(sheet_idx) {
             detect_sheet_remnants_single(
                 sheet,
-                cfg.nest_kerf_mm.clamp(12.5, 100.0),
+                cfg.nest_kerf_mm.clamp(14.0, 100.0),
                 cfg.nest_min_remnant_dim_mm.clamp(100.0, 2000.0),
                 code,
             );
@@ -1286,8 +1286,8 @@ impl NestingUiState {
         let nest_cfg = NestConfig {
             sheet_length: cfg.nest_sheet_length.max(100.0),
             sheet_width: cfg.nest_sheet_width.max(100.0),
-            trim_mm: cfg.nest_trim_mm.clamp(15.0, 200.0),
-            kerf_mm: cfg.nest_kerf_mm.clamp(12.5, 100.0),
+            trim_mm: cfg.nest_trim_mm.clamp(10.0, 200.0),
+            kerf_mm: cfg.nest_kerf_mm.clamp(14.0, 100.0),
             engine_mode: NestEngineMode::from_ini_str(&cfg.nest_engine_mode),
             rotation_mode: NestRotationMode::from_ini_str(&cfg.nest_rotation_mode),
             time_limit_secs: cfg.nest_time_secs.clamp(2, 600),
@@ -1406,8 +1406,8 @@ impl NestingUiState {
         let nest_cfg = NestConfig {
             sheet_length: cfg.nest_sheet_length.max(100.0),
             sheet_width: cfg.nest_sheet_width.max(100.0),
-            trim_mm: cfg.nest_trim_mm.clamp(15.0, 200.0),
-            kerf_mm: cfg.nest_kerf_mm.clamp(12.5, 100.0),
+            trim_mm: cfg.nest_trim_mm.clamp(10.0, 200.0),
+            kerf_mm: cfg.nest_kerf_mm.clamp(14.0, 100.0),
             engine_mode: NestEngineMode::from_ini_str(&cfg.nest_engine_mode),
             rotation_mode: NestRotationMode::from_ini_str(&cfg.nest_rotation_mode),
             time_limit_secs: cfg.nest_time_secs.clamp(2, 600),
@@ -4386,26 +4386,14 @@ impl NestingUiState {
                     ui.painter()
                         .line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0_f32, LINE));
 
-                    let inter = resp
-                        .interact(Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if inter.hovered() {
+                    if is_stk_hov {
                         ui_kit::set_hint(
                             &ctx,
-                            "Ctrl+klik: aktywuj / dezaktywuj · PPM: menu arkusza · F2 / dwuklik: zmień nazwę",
+                            "Ctrl+klik: aktywuj / dezaktywuj · PPM: menu arkusza · F2 / dwuklik: zmień nazwę · Kosz: usuń",
                         );
-                    }
-                    if inter.clicked() && ctx.input(|i| i.modifiers.ctrl) {
-                        if entry.used {
-                            entry.used = false;
-                            entry.selected = true;
-                        } else {
-                            entry.selected = !entry.selected;
+                        if ctx.input(|i| i.pointer.secondary_clicked()) {
+                            open_ppm = ctx.input(|i| i.pointer.interact_pos());
                         }
-                        persist_needed = true;
-                    }
-                    if inter.secondary_clicked() {
-                        open_ppm = inter.interact_pointer_pos();
                     }
                     if let Some(pos) = open_ppm {
                         self.ctx_menu_left_stock = Some((entry.id, pos));
@@ -4481,6 +4469,12 @@ impl NestingUiState {
         if let Some(did) = delete_id {
             if let Some(pos) = self.stock_sheets.iter().position(|x| x.id == did) {
                 let removed = self.stock_sheets.remove(pos);
+                for r in self.material_rules.values_mut() {
+                    r.assigned_remnant_ids.retain(|&id| id != did);
+                }
+                if self.popover_pick_stock_id == Some(did) {
+                    self.popover_pick_stock_id = None;
+                }
                 if self.renaming_stock_id == Some(did) {
                     self.renaming_stock_id = None;
                 }
@@ -5106,13 +5100,13 @@ impl NestingUiState {
 
                         ui.separator();
 
-                        // 2. Pola parametrów: Margines (min 15 mm), a przy szerokim oknie też Frez/Luz (min 12.5 mm) i Czas
-                        if cfg.nest_trim_mm < 15.0 {
-                            cfg.nest_trim_mm = 15.0;
+                        // 2. Pola parametrów: Margines (min 10 mm), a przy szerokim oknie też Frez/Luz (min 14 mm) i Czas
+                        if cfg.nest_trim_mm < 10.0 {
+                            cfg.nest_trim_mm = 10.0;
                             cfg_changed = true;
                         }
-                        if cfg.nest_kerf_mm < 12.5 {
-                            cfg.nest_kerf_mm = 12.5;
+                        if cfg.nest_kerf_mm < 14.0 {
+                            cfg.nest_kerf_mm = 14.0;
                             cfg_changed = true;
                         }
                         ui.label(RichText::new("Margines").size(FS_SM).color(TX_2));
@@ -5120,7 +5114,7 @@ impl NestingUiState {
                             ui,
                             "nest_bar_trim",
                             &mut cfg.nest_trim_mm,
-                            15.0..=150.0,
+                            10.0..=150.0,
                             0.5,
                             1,
                             "mm",
@@ -5129,7 +5123,7 @@ impl NestingUiState {
                             H_BAR_CTRL,
                             !self.is_running,
                         ) {
-                            cfg.nest_trim_mm = cfg.nest_trim_mm.clamp(15.0, 150.0);
+                            cfg.nest_trim_mm = cfg.nest_trim_mm.clamp(10.0, 150.0);
                             cfg_changed = true;
                         }
 
@@ -5139,7 +5133,7 @@ impl NestingUiState {
                                 ui,
                                 "nest_bar_kerf",
                                 &mut cfg.nest_kerf_mm,
-                                12.5..=80.0,
+                                14.0..=80.0,
                                 0.5,
                                 1,
                                 "mm",
@@ -5148,7 +5142,7 @@ impl NestingUiState {
                                 H_BAR_CTRL,
                                 !self.is_running,
                             ) {
-                                cfg.nest_kerf_mm = cfg.nest_kerf_mm.clamp(12.5, 80.0);
+                                cfg.nest_kerf_mm = cfg.nest_kerf_mm.clamp(14.0, 80.0);
                                 cfg_changed = true;
                             }
 
@@ -5642,6 +5636,17 @@ impl NestingUiState {
                         StrokeKind::Inside,
                     );
                 }
+                let def_click_r = Rect::from_min_max(
+                    def_drop_resp.response.rect.min,
+                    Pos2::new(
+                        (def_drop_resp.response.rect.right() - 165.0)
+                            .max(def_drop_resp.response.rect.left() + 120.0),
+                        def_drop_resp.response.rect.bottom(),
+                    ),
+                );
+                let def_click_resp = ui
+                    .interact(def_click_r, egui::Id::new("pop_def_hdr_click"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if let Some(payload) = def_dropped {
                     if payload.kind == StockSheetKind::Full {
                         cfg.nest_sheet_length = payload.length;
@@ -5649,7 +5654,7 @@ impl NestingUiState {
                         cfg_changed = true;
                         self.use_global_default_sheet = true;
                     }
-                } else if def_drop_resp.response.clicked() {
+                } else if def_click_resp.clicked() {
                     if let Some(pick_id) = self.popover_pick_stock_id {
                         if let Some(st) = self.stock_sheets.iter().find(|s| s.id == pick_id) {
                             if st.kind == StockSheetKind::Full {
@@ -6029,9 +6034,20 @@ impl NestingUiState {
                                 );
                             }
 
+                            let grp_hdr_r = Rect::from_min_size(
+                                grp_resp.response.rect.min,
+                                Vec2::new(grp_resp.response.rect.width(), 26.0),
+                            );
+                            let grp_click_resp = ui
+                                .interact(
+                                    grp_hdr_r,
+                                    egui::Id::new(("pop_grp_hdr_click", &grp.key)),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
                             if let Some(payload) = dropped {
                                 drop_actions.push((grp.key.clone(), (*payload).clone()));
-                            } else if grp_resp.response.clicked() {
+                            } else if grp_click_resp.clicked() {
                                 if let Some(pick_id) = self.popover_pick_stock_id {
                                     if let Some(st) =
                                         self.stock_sheets.iter().find(|s| s.id == pick_id)
@@ -6229,8 +6245,18 @@ impl NestingUiState {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
+                                let assigned_remnant_ids: std::collections::HashSet<u64> = self
+                                    .material_rules
+                                    .values()
+                                    .flat_map(|r| r.assigned_remnant_ids.iter().copied())
+                                    .collect();
                                 for st in &self.stock_sheets {
                                     if st.used {
+                                        continue;
+                                    }
+                                    if st.kind == StockSheetKind::Remnant
+                                        && assigned_remnant_ids.contains(&st.id)
+                                    {
                                         continue;
                                     }
                                     match self.popover_stock_filter {
@@ -6350,7 +6376,7 @@ impl NestingUiState {
                             ui,
                             "pop_kerf_mm",
                             &mut cfg.nest_kerf_mm,
-                            12.5..=80.0,
+                            14.0..=80.0,
                             0.5,
                             1,
                             "mm",
@@ -6359,7 +6385,7 @@ impl NestingUiState {
                             26.0,
                             !self.is_running,
                         ) {
-                            cfg.nest_kerf_mm = cfg.nest_kerf_mm.clamp(12.5, 80.0);
+                            cfg.nest_kerf_mm = cfg.nest_kerf_mm.clamp(14.0, 80.0);
                             cfg_changed = true;
                         }
                     });

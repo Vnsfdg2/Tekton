@@ -958,8 +958,9 @@ pub fn build_edge_banding_report_from_csv(
             names.iter().any(|n| low == *n)
         })
     };
-    let col_mat = find_col(&["faktyczny_material", "płyta", "plyta", "material", "materiał", "dekor"])
+    let col_mat = find_col(&["faktyczny_material", "płyta", "plyta", "material", "materiał"])
         .or_else(|| (doc.headers.len() >= 24).then_some(23));
+    let col_decor = find_col(&["dekor", "decor", "obrzeze_kolor", "kolor_obrzeza"]);
     let col_thk = find_col(&["lpz", "grubosc", "grubość", "thickness"])
         .or_else(|| (doc.headers.len() >= 4).then_some(3));
     let col_lpx = find_col(&["lpx", "dlugosc", "długość", "length"])
@@ -994,7 +995,14 @@ pub fn build_edge_banding_report_from_csv(
             .map(|v| v.round().max(1.0) as usize)
             .unwrap_or(1);
         let mat_raw = cell(col_mat);
-        let mat_disp = if mat_raw.is_empty() { "Bez materiału" } else { mat_raw };
+        let decor_raw = cell(col_decor);
+        let mat_disp_owned: String = match (mat_raw.is_empty(), decor_raw.is_empty()) {
+            (false, false) => format!("{mat_raw} · {decor_raw}"),
+            (false, true) => mat_raw.to_string(),
+            (true, false) => decor_raw.to_string(),
+            (true, true) => "Bez materiału".to_string(),
+        };
+        let mat_disp = mat_disp_owned.as_str();
 
         let long_dim = lpx.max(lpy);
         let short_dim = lpx.min(lpy);

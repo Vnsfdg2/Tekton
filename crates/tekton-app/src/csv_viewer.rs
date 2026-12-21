@@ -48,6 +48,25 @@ enum DisplayRow {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BulkEditField {
+    Material,
+    Dekor,
+    Client,
+    Order,
+}
+
+impl BulkEditField {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Material => "Materiał",
+            Self::Dekor => "Dekor",
+            Self::Client => "Klient",
+            Self::Order => "Zamówienie",
+        }
+    }
+}
+
 pub struct CsvViewerModal {
     pub open: bool,
     file_path: Option<PathBuf>,
@@ -64,8 +83,12 @@ pub struct CsvViewerModal {
     group_by_col: Option<usize>,
     collapsed_groups: HashSet<String>,
 
-    // Zaznaczenie i edycja inline
+    // Zaznaczenie i edycja inline (wielo-wierszowa: Ctrl+klik / Shift+klik)
     selected_source_row: Option<usize>,
+    selected_rows: HashSet<usize>,
+    bulk_edit_field: BulkEditField,
+    bulk_edit_value: String,
+    always_show_decor: bool,
     editing_cell: Option<(usize, usize)>, // (source_row_idx, col_idx)
     editing_buffer: String,
     focus_edit_next: bool,
@@ -103,6 +126,10 @@ impl Default for CsvViewerModal {
             group_by_col: None,
             collapsed_groups: HashSet::new(),
             selected_source_row: None,
+            selected_rows: HashSet::new(),
+            bulk_edit_field: BulkEditField::Material,
+            bulk_edit_value: String::new(),
+            always_show_decor: false,
             editing_cell: None,
             editing_buffer: String::new(),
             focus_edit_next: false,
@@ -237,7 +264,13 @@ impl CsvViewerModal {
                 .rows
                 .iter()
                 .any(|r| r.get(c).is_some_and(|v| !v.trim().is_empty()));
-            if has_data || self.group_by_col == Some(c)
+            if has_data
+                || (self.always_show_decor
+                    && doc
+                        .headers
+                        .get(c)
+                        .is_some_and(|h| h.trim().eq_ignore_ascii_case("dekor")))
+                || self.group_by_col == Some(c)
                 || self.sort_primary.is_some_and(|(sc, _)| sc == c)
                 || self.sort_secondary.is_some_and(|(sc, _)| sc == c)
             {
@@ -542,6 +575,10 @@ impl CsvViewerModal {
         let mut do_apply_bulk_pct = false;
         let mut do_zero_all_pct = false;
         let mut do_clean_material = false;
+        let mut do_add_decor_col = false;
+        let mut do_apply_bulk_edit = false;
+        let mut do_select_all_visible = false;
+        let mut do_clear_multi_sel = false;
 
         let file_label = self
             .file_path
@@ -567,6 +604,18 @@ impl CsvViewerModal {
         let mat_col = Self::detect_column_by_names(
             &headers_snapshot,
             &["faktyczny_material", "material", "materiał", "plyta", "płyta"],
+        );
+        let decor_col = Self::detect_column_by_names(
+            &headers_snapshot,
+            &["dekor", "decor", "obrzeze_kolor", "kolor_obrzeza"],
+        );
+        let client_col = Self::detect_column_by_names(
+            &headers_snapshot,
+            &["klient", "client", "odbiorca", "zamawiajacy", "inwestor", "kolumna18"],
+        );
+        let order_col = Self::detect_column_by_names(
+            &headers_snapshot,
+            &["nr_zlecenia", "zlecenie", "zamowienie", "zamówienie", "order", "nr_zamowienia", "kolumna14"],
         );
         let lpx_col = Self::detect_column_by_names(
             &headers_snapshot,
@@ -810,11 +859,11 @@ impl CsvViewerModal {
                                     });
                                 });
                             } else {
-                        // ── 2. Pasek narzędzi (2 kompaktowe wiersze) ──
+                        // ── 2. Pasek narzędzi (kompaktowe wiersze + masowa edycja i Dekor) ──
                         let toolbar_h = if mat_col.is_some() {
-                            104.0_f32
+                            136.0_f32
                         } else {
-                            74.0_f32
+                            106.0_f32
                         };
                         Frame::NONE
                             .fill(BG_2)
@@ -1196,6 +1245,100 @@ impl CsvViewerModal {
                                         }
                                     });
                                 }
+
+                                // Wiersz 4: + Dekor oraz masowa edycja zaznaczonych wierszy (Materiał / Dekor / Klient / Zamówienie)
+                                ui.horizontal(|ui| {
+                                    if ui_kit::btn(
+                                        ui,
+                                        BtnSpec::new(
+                                            "csv_add_decor_col",
+                                            if decor_col.is_some() {
+                                                "Pokaż Dekor"
+                                            } else {
+                                                "+ Kolumna Dekor"
+                                            },
+                                        )
+                                        .icon(Icon::Plus)
+                                        .height(H_ROW)
+                                        .hint("Dodaje/pokazuje kolumnę Dekor (rozdziela obrzeża w zakładce Obrzeża mb)"),
+                                    )
+                                    .clicked()
+                                    {
+                                        do_add_decor_col = true;
+                                    }
+
+                                    ui.add_space(8.0);
+                                    let sel_cnt = self.selected_rows.len().max(usize::from(self.selected_source_row.is_some()));
+                                    ui.label(
+                                        egui::RichText::new(format!("Zazn.: {sel_cnt}"))
+                                            .size(FS_SM)
+                                            .color(if sel_cnt > 1 { ACC_2 } else { TX_2 }),
+                                    );
+                                    if ui_kit::btn(
+                                        ui,
+                                        BtnSpec::new("csv_sel_all_vis", "Zazn. wid.")
+                                            .height(H_ROW)
+                                            .hint("Zaznacz wszystkie widoczne wiersze (Ctrl+klik / Shift+klik wybiera wybrane)"),
+                                    )
+                                    .clicked()
+                                    {
+                                        do_select_all_visible = true;
+                                    }
+                                    if sel_cnt > 0
+                                        && ui_kit::btn(
+                                            ui,
+                                            BtnSpec::new("csv_sel_clear", "Odznacz")
+                                                .height(H_ROW),
+                                        )
+                                        .clicked()
+                                    {
+                                        do_clear_multi_sel = true;
+                                    }
+
+                                    ui.add_space(6.0);
+                                    egui::ComboBox::from_id_salt("csv_bulk_field")
+                                        .selected_text(self.bulk_edit_field.label())
+                                        .width(104.0)
+                                        .show_ui(ui, |ui| {
+                                            for fld in [
+                                                BulkEditField::Material,
+                                                BulkEditField::Dekor,
+                                                BulkEditField::Client,
+                                                BulkEditField::Order,
+                                            ] {
+                                                ui.selectable_value(
+                                                    &mut self.bulk_edit_field,
+                                                    fld,
+                                                    fld.label(),
+                                                );
+                                            }
+                                        });
+                                    let bulk_te = ui.add(
+                                        TextEdit::singleline(&mut self.bulk_edit_value)
+                                            .desired_width(180.0)
+                                            .hint_text("Nowa wartość dla zaznaczonych…")
+                                            .font(FontId::proportional(FS_MD)),
+                                    );
+                                    let enter_apply =
+                                        bulk_te.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                    if ui_kit::btn(
+                                        ui,
+                                        BtnSpec::new(
+                                            "csv_bulk_apply",
+                                            &format!("Zastosuj ({sel_cnt})"),
+                                        )
+                                        .icon(Icon::Check)
+                                        .height(H_ROW)
+                                        .enabled(sel_cnt > 0)
+                                        .disabled_reason("Zaznacz jeden lub kilka wierszy (Ctrl+klik / Shift+klik)")
+                                        .hint("Ustawia wpisaną wartość w wybranej kolumnie dla wszystkich zaznaczonych wierszy"),
+                                    )
+                                    .clicked()
+                                        || (enter_apply && sel_cnt > 0)
+                                    {
+                                        do_apply_bulk_edit = true;
+                                    }
+                                });
                             });
 
                         // Linia pod paskiem narzędzi
@@ -1279,6 +1422,7 @@ impl CsvViewerModal {
                                 sort_secondary: self.sort_secondary,
                                 group_by_col: self.group_by_col,
                                 selected_source_row: self.selected_source_row,
+                                selected_rows: &self.selected_rows,
                                 editing_cell: self.editing_cell,
                                 editing_buffer: &mut self.editing_buffer,
                                 focus_edit_next: &mut self.focus_edit_next,
@@ -1334,7 +1478,52 @@ impl CsvViewerModal {
                             if self.editing_cell.is_some_and(|(er, _)| er != sr) {
                                 self.commit_edit();
                             }
-                            self.selected_source_row = Some(sr);
+                            let (ctrl_held, shift_held) =
+                                ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+                            if shift_held {
+                                let anchor = self.selected_source_row.unwrap_or(sr);
+                                let pos_of = |target: usize| -> Option<usize> {
+                                    display_rows.iter().position(|dr| {
+                                        matches!(dr, DisplayRow::DataRow { source_idx } if *source_idx == target)
+                                    })
+                                };
+                                if let (Some(a), Some(b)) = (pos_of(anchor), pos_of(sr)) {
+                                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                                    if !ctrl_held {
+                                        self.selected_rows.clear();
+                                    }
+                                    for dr in &display_rows[lo..=hi] {
+                                        if let DisplayRow::DataRow { source_idx } = dr {
+                                            self.selected_rows.insert(*source_idx);
+                                        }
+                                    }
+                                } else {
+                                    self.selected_rows.insert(sr);
+                                }
+                                self.selected_source_row = Some(sr);
+                            } else if ctrl_held {
+                                if !self.selected_rows.remove(&sr) {
+                                    self.selected_rows.insert(sr);
+                                }
+                                self.selected_source_row = Some(sr);
+                            } else {
+                                self.selected_rows.clear();
+                                self.selected_rows.insert(sr);
+                                self.selected_source_row = Some(sr);
+                            }
+                        }
+                        if do_select_all_visible {
+                            self.selected_rows.clear();
+                            for dr in &display_rows {
+                                if let DisplayRow::DataRow { source_idx } = dr {
+                                    self.selected_rows.insert(*source_idx);
+                                }
+                            }
+                            self.selected_source_row = self.selected_rows.iter().next().copied();
+                        }
+                        if do_clear_multi_sel {
+                            self.selected_rows.clear();
+                            self.selected_source_row = None;
                         }
                         if let Some((r_idx, c_idx)) = start_edit_cell {
                             if self.editing_cell != Some((r_idx, c_idx)) {
@@ -1984,6 +2173,110 @@ impl CsvViewerModal {
             self.commit_edit();
             self.apply_current_order_permanently();
         }
+        if do_add_decor_col {
+            self.commit_edit();
+            self.always_show_decor = true;
+            if let Some(doc) = self.doc.as_mut() {
+                if decor_col.is_none() {
+                    let insert_at = mat_col
+                        .map(|mc| (mc + 1).min(doc.headers.len()))
+                        .unwrap_or(doc.headers.len());
+                    doc.headers.insert(insert_at, "Dekor".to_string());
+                    for row in &mut doc.rows {
+                        let at = insert_at.min(row.len());
+                        row.insert(at, String::new());
+                    }
+                    self.dirty = true;
+                    self.status_msg = Some((
+                        "Dodano kolumnę 'Dekor' — możesz przypisać dekory i rozdzielić obrzeża".to_string(),
+                        false,
+                    ));
+                } else {
+                    self.status_msg = Some(("Pokazano kolumnę 'Dekor'".to_string(), false));
+                }
+                self.table_version = self.table_version.wrapping_add(1);
+            }
+        }
+        if do_apply_bulk_edit {
+            self.commit_edit();
+            let targets: Vec<usize> = if !self.selected_rows.is_empty() {
+                let mut v: Vec<usize> = self.selected_rows.iter().copied().collect();
+                v.sort_unstable();
+                v
+            } else if let Some(sr) = self.selected_source_row {
+                vec![sr]
+            } else {
+                Vec::new()
+            };
+            if !targets.is_empty() {
+                if let Some(doc) = self.doc.as_mut() {
+                    let col_idx = match self.bulk_edit_field {
+                        BulkEditField::Material => mat_col.unwrap_or_else(|| {
+                            doc.headers.push("Faktyczny_Material".to_string());
+                            let idx = doc.headers.len() - 1;
+                            for r in &mut doc.rows {
+                                r.resize(doc.headers.len(), String::new());
+                            }
+                            idx
+                        }),
+                        BulkEditField::Dekor => {
+                            self.always_show_decor = true;
+                            decor_col.unwrap_or_else(|| {
+                                let insert_at = mat_col
+                                    .map(|mc| (mc + 1).min(doc.headers.len()))
+                                    .unwrap_or(doc.headers.len());
+                                doc.headers.insert(insert_at, "Dekor".to_string());
+                                for r in &mut doc.rows {
+                                    let at = insert_at.min(r.len());
+                                    r.insert(at, String::new());
+                                }
+                                insert_at
+                            })
+                        }
+                        BulkEditField::Client => client_col.unwrap_or_else(|| {
+                            doc.headers.push("Klient".to_string());
+                            let idx = doc.headers.len() - 1;
+                            for r in &mut doc.rows {
+                                r.resize(doc.headers.len(), String::new());
+                            }
+                            idx
+                        }),
+                        BulkEditField::Order => order_col.unwrap_or_else(|| {
+                            doc.headers.push("Nr_Zlecenia".to_string());
+                            let idx = doc.headers.len() - 1;
+                            for r in &mut doc.rows {
+                                r.resize(doc.headers.len(), String::new());
+                            }
+                            idx
+                        }),
+                    };
+                    let new_val = self.bulk_edit_value.trim().to_string();
+                    let mut updated = 0usize;
+                    for ri in targets {
+                        if let Some(row) = doc.rows.get_mut(ri) {
+                            if row.len() <= col_idx {
+                                row.resize(col_idx + 1, String::new());
+                            }
+                            row[col_idx] = new_val.clone();
+                            updated += 1;
+                        }
+                    }
+                    if updated > 0 {
+                        self.dirty = true;
+                        self.table_version = self.table_version.wrapping_add(1);
+                        self.status_msg = Some((
+                            format!(
+                                "Ustawiono '{}' = '{}' dla {} wierszy — zapisz przyciskiem 'Zapisz CSV'",
+                                self.bulk_edit_field.label(),
+                                new_val,
+                                updated
+                            ),
+                            false,
+                        ));
+                    }
+                }
+            }
+        }
         if do_clean_material {
             self.commit_edit();
             if let (Some(mc), Some(doc)) = (mat_col, self.doc.as_mut()) {
@@ -2284,6 +2577,7 @@ struct CsvTableDelegate<'a> {
     sort_secondary: Option<(usize, bool)>,
     group_by_col: Option<usize>,
     selected_source_row: Option<usize>,
+    selected_rows: &'a HashSet<usize>,
     editing_cell: Option<(usize, usize)>,
     editing_buffer: &'a mut String,
     focus_edit_next: &'a mut bool,
@@ -2506,7 +2800,8 @@ impl<'a> TableDelegate for CsvTableDelegate<'a> {
                 }
             }
             DisplayRow::DataRow { source_idx } => {
-                let is_selected = self.selected_source_row == Some(*source_idx);
+                let is_selected = self.selected_source_row == Some(*source_idx)
+                    || self.selected_rows.contains(source_idx);
                 let base_bg = if is_selected {
                     BG_SEL
                 } else if row_idx % 2 == 0 {

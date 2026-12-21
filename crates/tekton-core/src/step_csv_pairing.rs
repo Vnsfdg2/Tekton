@@ -1231,7 +1231,7 @@ pub fn run_step_csv_pairing_with_map(
         let file = cell_of(row, cols.col_file);
         let desc = cell_of(row, cols.col_desc);
         let code_eff = if !code.is_empty() {
-            code.clone()
+            extract_part_code(&code)
         } else if !file.is_empty() {
             extract_part_code(&file)
         } else {
@@ -1861,14 +1861,6 @@ pub fn build_tekton_standard_csv_with_strip_words(
         } else {
             fallback_material.trim()
         };
-        let mat_up = mat_eff.to_ascii_uppercase();
-        let mat_base = if mat_up.contains("MDF") {
-            "MDF"
-        } else if mat_up.contains("HDF") {
-            "HDF"
-        } else {
-            "Wiór"
-        };
         let client_eff = if !client_override.trim().is_empty() {
             client_override.trim()
         } else {
@@ -1880,7 +1872,7 @@ pub fn build_tekton_standard_csv_with_strip_words(
             r.csv_order.trim()
         };
         let code_eff = if !r.code.trim().is_empty() {
-            r.code.trim().to_string()
+            extract_part_code(r.code.trim())
         } else {
             extract_part_code(&r.file_stem)
         };
@@ -1900,28 +1892,29 @@ pub fn build_tekton_standard_csv_with_strip_words(
         } else {
             "1"
         };
-
-        let mut rec = vec![String::new(); 28];
-        rec[0] = "FORMATKA_WIOR".to_string();
-        rec[1] = fmt_mm(target_l);
-        rec[2] = fmt_mm(target_w);
-        rec[3] = fmt_mm(thk);
-        rec[4] = r.csv_qty.unwrap_or(1).to_string();
-        rec[5] = desc_eff;
-        rec[13] = order_eff.to_string();
-        rec[16] = mat_base.to_string();
-        rec[17] = client_eff.to_string();
-        rec[21] = grain_flag.to_string();
-        rec[22] = r.resolved_edge_code.clone();
-        rec[23] = if mat_eff.is_empty() {
+        let mat_fmt = if mat_eff.is_empty() {
             String::new()
         } else {
             crate::format_material_with_thickness(mat_eff, thk, strip_words)
         };
-        rec[24] = code_eff;
-        rec[25] = route_str;
-        rec[26] = "0".to_string();
-        rec[27] = r.file_stem.clone();
+        let rec = vec![
+            code_eff,                     // 0: Nr_Szafki (krótki kod formatki)
+            fmt_mm(target_l),             // 1: Dlugosc
+            fmt_mm(target_w),             // 2: Szerokosc
+            fmt_mm(thk),                  // 3: Grubosc
+            r.csv_qty.unwrap_or(1).to_string(), // 4: Ilosc
+            r.resolved_edge_code.clone(), // 5: Zakladka (kod obrzeży)
+            mat_fmt,                      // 6: Faktyczny_Material
+            String::new(),                // 7: Dekor (do ręcznego rozdzielenia obrzeży)
+            grain_flag.to_string(),       // 8: Sloj
+            route_str,                    // 9: Wiercenia (trasa CNC)
+            desc_eff,                     // 10: Opis
+            r.csv_cabinet.clone(),        // 11: Szafka
+            r.csv_room.clone(),           // 12: Pomieszczenie
+            client_eff.to_string(),       // 13: Klient
+            order_eff.to_string(),        // 14: Nr_Zlecenia
+            r.file_stem.clone(),          // 15: Nazwa_Pliku
+        ];
         rows.push(rec);
     }
 
@@ -2121,34 +2114,34 @@ mod tests {
             "ZL-2026-99",
             "18mm MDF Biały Mat",
         );
-        assert_eq!(std_doc.headers.len(), 28);
-        assert_eq!(std_doc.headers[22], "Zakladka");
-        assert_eq!(std_doc.headers[23], "Faktyczny_Material");
-        assert_eq!(std_doc.headers[24], "Nr_Szafki");
-        assert_eq!(std_doc.headers[25], "Wiercenia");
-        assert_eq!(std_doc.headers[26], "Obrot_Nesting");
-        assert_eq!(std_doc.headers[27], "Nazwa_Pliku");
+        assert_eq!(std_doc.headers.len(), 16);
+        assert_eq!(std_doc.headers[0], "Nr_Szafki");
+        assert_eq!(std_doc.headers[5], "Zakladka");
+        assert_eq!(std_doc.headers[6], "Faktyczny_Material");
+        assert_eq!(std_doc.headers[7], "Dekor");
+        assert_eq!(std_doc.headers[9], "Wiercenia");
+        assert_eq!(std_doc.headers[13], "Klient");
+        assert_eq!(std_doc.headers[14], "Nr_Zlecenia");
+        assert_eq!(std_doc.headers[15], "Nazwa_Pliku");
         assert_eq!(std_doc.rows.len(), 2);
 
         let r0 = &std_doc.rows[0];
-        assert_eq!(r0[0], "FORMATKA_WIOR");
+        assert_eq!(r0[0], "SZ-00-02");
         assert_eq!(r0[1], "720");
         assert_eq!(r0[2], "500");
         assert_eq!(r0[3], "18");
-        assert_eq!(r0[13], "ZL-2026-99");
-        assert_eq!(r0[16], "MDF");
-        assert_eq!(r0[17], "Jan Kowalski");
-        assert_eq!(r0[22], "2D0K");
-        assert_eq!(r0[23], "18mm MDF Biały Mat");
-        assert_eq!(r0[24], "SZ-00-02");
-        assert_eq!(r0[25], "Wiertarka");
-        assert_eq!(r0[26], "0");
-        assert_eq!(r0[27], "SZ-00-02_Bok_720x500");
+        assert_eq!(r0[5], "2D0K");
+        assert_eq!(r0[6], "18mm MDF Biały Mat");
+        assert_eq!(r0[7], "");
+        assert_eq!(r0[9], "Wiertarka");
+        assert_eq!(r0[13], "Jan Kowalski");
+        assert_eq!(r0[14], "ZL-2026-99");
+        assert_eq!(r0[15], "SZ-00-02_Bok_720x500");
 
         let r1 = &std_doc.rows[1];
-        assert_eq!(r1[24], "SZ-00-05");
-        assert_eq!(r1[25], "Wiercenie Nesting");
-        assert_eq!(r1[27], "SZ-00-05_Polka_600x400");
+        assert_eq!(r1[0], "SZ-00-05");
+        assert_eq!(r1[9], "Wiercenie Nesting");
+        assert_eq!(r1[15], "SZ-00-05_Polka_600x400");
     }
 
     #[test]

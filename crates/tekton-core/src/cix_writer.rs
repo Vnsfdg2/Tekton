@@ -417,6 +417,37 @@ pub fn extract_sheet_cix_ops(
             let layer = ent.layer();
             let transformed = transform_dxf_entity_ex(ent, inst.reflected, rot_rad, inst.tx, inst.ty);
 
+            // A2) Otwory poziome / boczne (`WIERCENIE_BOK`) — wyłącznie geometria pomocnicza GEO dla orientacji
+            if is_layer_prefix(layer, &opts.layer_wiercenie_bok) {
+                match &transformed {
+                    DxfEntity::ClosedPolyline { vertices, .. } => {
+                        let pts = tessellate_dxf_polyline(vertices, 6.0);
+                        if pts.len() >= 3 {
+                            summary
+                                .ref_geoms
+                                .push(CixRefGeom::ClosedPolyline { points: pts });
+                        }
+                    }
+                    DxfEntity::OpenPolyline { vertices, .. } => {
+                        let pts = tessellate_dxf_polyline(vertices, 6.0);
+                        if pts.len() >= 2 {
+                            summary
+                                .ref_geoms
+                                .push(CixRefGeom::OpenPolyline { points: pts });
+                        }
+                    }
+                    DxfEntity::Circle { cx, cy, radius, .. } if *radius > 0.05 => {
+                        summary.ref_geoms.push(CixRefGeom::Circle {
+                            cx: *cx,
+                            cy: *cy,
+                            radius: *radius,
+                        });
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
             // A) Otwory pionowe na warstwie WIERCENIE* (z wyłączeniem WIERCENIE_BOK!)
             if is_layer_prefix(layer, &opts.layer_wiercenie)
                 && !is_layer_prefix(layer, &opts.layer_wiercenie_bok)
@@ -1360,7 +1391,7 @@ mod tests {
 
         // Tylko 2 wiercenia B_GEO (oba z Frontu: Ø5 przelot i Ø35 GW14), Ø8 z Boku NIE dostał B_GEO!
         assert_eq!(summary.drills.len(), 2);
-        assert_eq!(summary.ref_geoms.len(), 2); // Ø12 nieznany z Frontu + Ø8 z Boku jako czyste GEO
+        assert_eq!(summary.ref_geoms.len(), 3); // Ø12 nieznany z Frontu + Ø8 z Boku + poziomy otwór WIERCENIE_BOK jako czyste GEO
         assert_eq!(summary.grooves.len(), 1);
         assert_eq!(summary.cutouts.len(), 2);
         assert_eq!(summary.warnings.len(), 1);

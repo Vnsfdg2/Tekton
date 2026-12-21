@@ -228,8 +228,8 @@ impl Default for NestConfig {
         Self {
             sheet_length: 2800.0,
             sheet_width: 2070.0,
-            trim_mm: 15.0,
-            kerf_mm: 12.5,
+            trim_mm: 10.0,
+            kerf_mm: 14.0,
             engine_mode: NestEngineMode::Sparrow,
             rotation_mode: NestRotationMode::RespectGrain,
             time_limit_secs: 15,
@@ -587,8 +587,7 @@ impl NestInputPart {
         let outer_area = polygon_unsigned_area(&outer_contour).max(1.0);
         let area_mm2 = (outer_area - holes_area).max(1.0);
 
-        let bbox_area = (scene.width_x * scene.height_y).max(1.0);
-        let is_rectangular = (outer_area - bbox_area).abs() <= bbox_area * 0.005;
+        let is_rectangular = is_axis_aligned_rect_poly(&outer_contour);
         let has_slanted = detect_slanted_edges(&outer_contour);
 
         let has_asymmetric_ops = panel_copy.operations.iter().any(|op| match op {
@@ -793,8 +792,7 @@ impl NestInputPart {
             .sum();
         let outer_area = polygon_unsigned_area(&imp.outer_contour).max(1.0);
         let area_mm2 = (outer_area - holes_area).max(1.0);
-        let bbox_area = (imp.scene.width_x * imp.scene.height_y).max(1.0);
-        let is_rectangular = (outer_area - bbox_area).abs() <= bbox_area * 0.005;
+        let is_rectangular = is_axis_aligned_rect_poly(&imp.outer_contour);
         let has_slanted = detect_slanted_edges(&imp.outer_contour);
         let has_asym = imp.has_asymmetric_ops || detect_asymmetric_ops(&imp.scene.entities);
         let grain = grain_override.unwrap_or(imp.detected_grain);
@@ -4114,6 +4112,28 @@ fn resolve_ext_rotation(part: &NestInputPart, rot_mode: NestRotationMode) -> Ext
         NestRotationMode::Step5 => ExtRotation::Stepped { step: 5.0 },
         NestRotationMode::Continuous => ExtRotation::Continuous {},
     }
+}
+
+/// Zwraca `true` wyłącznie dla faktycznego prostokąta osiowego bez zaokrągleń rogów i ścięć.
+/// Samo porównanie pola (`0.5%`) uznawało formatki z dwoma zaokrąglonymi narożnikami (np. R15–R30)
+/// za prostokąty, przez co `cix_planner` zastępował ich łuki ostrymi rogami.
+fn is_axis_aligned_rect_poly(pts: &[[f64; 2]]) -> bool {
+    if pts.len() < 4 {
+        return false;
+    }
+    let (min_x, min_y, max_x, max_y) = poly_bbox(pts);
+    let bbox_area = ((max_x - min_x) * (max_y - min_y)).max(1.0);
+    let poly_area = polygon_unsigned_area(pts);
+    if (poly_area - bbox_area).abs() > bbox_area * 0.001 {
+        return false;
+    }
+    let tol = 0.25;
+    pts.iter().all(|&[x, y]| {
+        (x - min_x).abs() <= tol
+            || (x - max_x).abs() <= tol
+            || (y - min_y).abs() <= tol
+            || (y - max_y).abs() <= tol
+    })
 }
 
 fn sanitize_polygon_for_jagua(pts: &[[f64; 2]]) -> Vec<(f32, f32)> {

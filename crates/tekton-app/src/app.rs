@@ -16,7 +16,7 @@ use crate::settings::{SettingsAction, SettingsCategory, SettingsDialogState};
 use crate::theme::*;
 use crate::ui_kit::{
     self, BtnSpec, BtnVariant, Icon, ToastKind, btn, draw_icon, icon_btn, icon_widget,
-    show_context_menu, show_modal_dlg, show_popup_menu_at_width, split_button, split_button_down,
+    show_modal_dlg, show_popup_menu_at_width, split_button, split_button_down,
 };
 use crate::updater::{UpdateChecker, UpdateStatus};
 use crate::viewport::{
@@ -145,6 +145,7 @@ pub struct NanxingStudioApp {
     pub drill_include_nesting_emergency: bool,
     /// Filtr trasy w lewym panelu Etapu 1 (`None` = wszystkie formatki).
     pub parts_route_filter: Option<MachiningRoute>,
+    pub parts_custom_thk_buf: String,
     /// Czy przy aktualizacji / eksporcie CSV dopisywać kolumnę `TRASA_CNC` (lub aktualizować `Wiercenia`).
     pub csv_export_include_route_col: bool,
     pub active_folder_path: String,
@@ -233,6 +234,7 @@ impl NanxingStudioApp {
             saved_layers_before_tool: None,
             drill_include_nesting_emergency: false,
             parts_route_filter: None,
+            parts_custom_thk_buf: String::new(),
             csv_export_include_route_col: true,
             active_folder_path: start_path,
             csv_matched_panels: 0,
@@ -314,6 +316,67 @@ impl NanxingStudioApp {
             Some(format!(
                 "UWAGA: istnieją dezaktywowane operacje ({ops_cnt} szt. na {parts_cnt} formatkach) — bez obróbki (w DXF/CIX tylko linie GEO na warstwie DEZAKTYWOWANE)"
             ))
+        } else {
+            None
+        }
+    }
+
+    /// Zwraca minimalną bezpieczną grubość formatki wynikającą z aktywnych (niedezaktywowanych)
+    /// operacji nieprzelotowych — aby zmiana grubości w locie nie wypchnęła otworu/rowka/kieszeni
+    /// poza formatkę ani nie zamieniła ślepej obróbki w przelotową.
+    fn min_allowed_thickness_for_panel(panel: &PanelProgram) -> Option<(f64, String)> {
+        let cur_thk = panel.thickness;
+        let mut max_depth = 0.0_f64;
+        let mut reason = String::new();
+        for (idx, op) in panel.operations.iter().enumerate() {
+            if panel.is_op_disabled(idx) {
+                continue;
+            }
+            let (d, lbl) = match op {
+                Operation::VerticalDrill {
+                    diameter,
+                    depth,
+                    is_through,
+                    ..
+                } if !*is_through && *depth > 0.05 && *depth < cur_thk - 0.05 => {
+                    (*depth, format!("otwór nieprzelotowy Ø{:.1} (gł. {:.1} mm)", diameter, depth))
+                }
+                Operation::Groove { depth, .. }
+                    if *depth > 0.05 && *depth < cur_thk - 0.15 =>
+                {
+                    (*depth, format!("rowek/wręg nieprzelotowy (gł. {:.1} mm)", depth))
+                }
+                Operation::MillPocket {
+                    depth, is_through, ..
+                } if !*is_through && *depth > 0.05 && *depth < cur_thk - 0.15 => {
+                    (*depth, format!("kieszeń nieprzelotowa (gł. {:.1} mm)", depth))
+                }
+                Operation::LamelloP14 {
+                    face, max_depth, ..
+                } if (*face == 5 || *face == 6) && *max_depth > 0.05 && *max_depth < cur_thk - 0.05 => {
+                    (*max_depth, format!("Lamello P14 F{} (gł. {:.1} mm)", face, max_depth))
+                }
+                Operation::LamelloCabineo {
+                    depth,
+                    collar_depth,
+                    ..
+                } => {
+                    let cd = depth.max(collar_depth.unwrap_or(0.0));
+                    if cd > 0.05 && cd < cur_thk - 0.05 {
+                        (cd, format!("Cabineo (gł. {:.1} mm)", cd))
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            if d > max_depth {
+                max_depth = d;
+                reason = lbl;
+            }
+        }
+        if max_depth > 0.05 {
+            Some((max_depth, reason))
         } else {
             None
         }
@@ -4686,7 +4749,8 @@ impl NanxingStudioApp {
                                     .as_deref()
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty())
-                                    .map(str::to_string)
+                                    .map(tekton_core::step_csv_pairing::extract_part_code)
+                                    .filter(|s| !s.is_empty())
                                     .unwrap_or_else(|| format!("#{:02}", idx + 1));
                                 let mat_str = csv_m
                                     .as_ref()
@@ -5070,7 +5134,8 @@ impl NanxingStudioApp {
                                 .as_deref()
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
-                                .map(str::to_string)
+                                .map(tekton_core::step_csv_pairing::extract_part_code)
+                                .filter(|s| !s.is_empty())
                                 .unwrap_or_else(|| format!("#{:02}", idx + 1));
                             let edge_code_txt =
                                 panel_edge_code_display(loaded, self.cfg.sticker_drawer_order_dk);
@@ -5700,9 +5765,12 @@ impl NanxingStudioApp {
             let mut do_clear_parts_ops = false;
             let mut do_clear_edges = false;
             let mut do_reveal_file = false;
+            let mut do_reload_step = false;
+            let mut do_delete_panel = false;
+            let mut req_set_thickness: Option<f64> = None;
 
             let is_parts_mode = self.stage == AppStage::PartsCsv;
-            let (has_user_xforms, has_route_ov, has_parts_ops, has_edges, has_src_file) =
+            let (has_user_xforms, has_route_ov, has_parts_ops, has_edges, has_src_file, cur_thk, min_thk_info) =
                 match self.panels.get(p_idx) {
                     Some(p) => (
                         !p.user_transforms.is_empty(),
@@ -5716,12 +5784,101 @@ impl NanxingStudioApp {
                             || p.program.outline.iter().any(|pt| pt.banded)
                             || p.dxf_program.outline.iter().any(|pt| pt.banded),
                         p.source_path.as_ref().is_some_and(|sp| sp.exists()),
+                        p.program.thickness,
+                        Self::min_allowed_thickness_for_panel(&p.program),
                     ),
-                    None => (false, false, false, false, false),
+                    None => (false, false, false, false, false, 18.0, None),
                 };
+            let thk_right = format!("{} mm", format_num(cur_thk));
 
-            show_context_menu(ctx, "step_left_row_ppm", &mut open_pos, |m| {
+            ui_kit::show_context_menu_with_width(ctx, "step_left_row_ppm", &mut open_pos, 268.0, |m| {
                 if is_parts_mode {
+                    m.submenu_item(
+                        "parts_thk_sub",
+                        Some(Icon::Thickness),
+                        "Zmień grubość",
+                        &thk_right,
+                        "Zmienia grubość formatki w locie (wyszarza wartości za cienkie dla ślepych obróbek)",
+                        204.0,
+                        |sub| {
+                            sub.header_label("GRUBOŚĆ FORMATKI");
+                            for &t in &[12.0_f64, 16.0, 18.0, 19.0, 25.0, 28.0, 36.0, 38.0] {
+                                let is_cur = (t - cur_thk).abs() < 0.05;
+                                let too_thin = min_thk_info
+                                    .as_ref()
+                                    .is_some_and(|(max_d, _)| t <= *max_d + 0.01);
+                                let lbl = format!("{} mm", format_num(t));
+                                let ht = if too_thin {
+                                    let (_, ref rsn) = min_thk_info.as_ref().unwrap();
+                                    format!("Niedostępna: za cienka — {rsn}")
+                                } else {
+                                    format!("Ustaw grubość {} mm", format_num(t))
+                                };
+                                if sub.item_with_hint(
+                                    if is_cur { Some(Icon::Check) } else { None },
+                                    &lbl,
+                                    if too_thin { "za cienka" } else { "" },
+                                    !too_thin,
+                                    &ht,
+                                ) {
+                                    req_set_thickness = Some(t);
+                                }
+                            }
+                            sub.separator();
+                            let row_w = sub.ui.available_width().max(180.0);
+                            sub.ui.allocate_ui_with_layout(
+                                Vec2::new(row_w, 26.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(10.0);
+                                    ui.label(RichText::new("Inna").size(FS_MD).color(TX));
+                                    ui.add_space(6.0);
+                                    let te = ui.add_sized(
+                                        [58.0, 20.0],
+                                        egui::TextEdit::singleline(&mut self.parts_custom_thk_buf)
+                                            .font(egui::FontId::monospace(FS_SM))
+                                            .hint_text("mm"),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.add_space(8.0);
+                                            ui.label(
+                                                RichText::new("Enter")
+                                                    .monospace()
+                                                    .size(FS_XS)
+                                                    .color(TX_3),
+                                            );
+                                        },
+                                    );
+                                    if te.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                        let parsed = self
+                                            .parts_custom_thk_buf
+                                            .trim()
+                                            .replace(',', ".")
+                                            .parse::<f64>();
+                                        if let Ok(v) = parsed {
+                                            if (3.0..=80.0).contains(&v) {
+                                                req_set_thickness = Some(v);
+                                                self.parts_custom_thk_buf.clear();
+                                                sub.clicked_any = true;
+                                            }
+                                        }
+                                    }
+                                },
+                            );
+                        },
+                    );
+                    if m.item_with_hint(
+                        Some(Icon::Refresh),
+                        "Przeładuj model STEP",
+                        "",
+                        has_src_file,
+                        "Wczytuje ponownie geometrię z pliku STEP na dysku bez przeładowywania projektu",
+                    ) {
+                        do_reload_step = true;
+                    }
+                    m.separator();
                     if m.item(Some(Icon::Refresh), "Zmień trasę (W / N / R)", "", true) {
                         do_cycle_route = true;
                     }
@@ -5744,6 +5901,16 @@ impl NanxingStudioApp {
                     if m.item(Some(Icon::Folder), "Pokaż plik w folderze…", "", has_src_file) {
                         do_reveal_file = true;
                     }
+                    m.separator();
+                    if m.danger_item_with_hint(
+                        Some(Icon::Trash),
+                        "Usuń formatkę z listy",
+                        "Del",
+                        true,
+                        "Usuwa formatkę z bieżącego projektu (plik STEP na dysku zostaje)",
+                    ) {
+                        do_delete_panel = true;
+                    }
                 } else {
                     if m.item(Some(Icon::RotateCw), "Obróć +90°", "", true) {
                         do_rot_cw = true;
@@ -5764,7 +5931,122 @@ impl NanxingStudioApp {
                 }
             });
 
-            if do_rot_cw {
+            if let Some(new_thk) = req_set_thickness {
+                if let Some((max_d, rsn)) = self
+                    .panels
+                    .get(p_idx)
+                    .and_then(|p| Self::min_allowed_thickness_for_panel(&p.program))
+                {
+                    if new_thk <= max_d + 0.01 {
+                        self.set_status(format!(
+                            "Nie można ustawić grubości {} mm — za cienka: {rsn}",
+                            format_num(new_thk)
+                        ));
+                    } else {
+                        self.push_undo("zmiana grubości formatki");
+                        let conv_opts = self.cfg.to_convert_options();
+                        if let Some(p) = self.panels.get_mut(p_idx) {
+                            p.program.thickness = new_thk;
+                            p.dxf_program.thickness = new_thk;
+                            recompute_panel_warnings(&mut p.program, &conv_opts);
+                            let name = p.program.name.clone();
+                            self.set_status(format!(
+                                "Zmieniono grubość formatki {name} → {} mm",
+                                format_num(new_thk)
+                            ));
+                        }
+                    }
+                } else {
+                    self.push_undo("zmiana grubości formatki");
+                    let conv_opts = self.cfg.to_convert_options();
+                    if let Some(p) = self.panels.get_mut(p_idx) {
+                        p.program.thickness = new_thk;
+                        p.dxf_program.thickness = new_thk;
+                        recompute_panel_warnings(&mut p.program, &conv_opts);
+                        let name = p.program.name.clone();
+                        self.set_status(format!(
+                            "Zmieniono grubość formatki {name} → {} mm",
+                            format_num(new_thk)
+                        ));
+                    }
+                }
+            } else if do_reload_step {
+                let src_path = self.panels.get(p_idx).and_then(|p| p.source_path.clone());
+                if let Some(sp) = src_path {
+                    let conv_opts = self.cfg.to_convert_options();
+                    match load_step_panel(&sp, &conv_opts) {
+                        Ok(mut reloaded) => {
+                            self.push_undo("przeładowanie modelu STEP");
+                            if let Some(old) = self.panels.get_mut(p_idx) {
+                                let saved_xforms = old.user_transforms.clone();
+                                let saved_edges = old.program.edges.clone();
+                                let saved_edge_manual = old.edge_manual;
+                                let saved_csv_enr = old.csv_enrichment.clone();
+                                let saved_allowances = old.edge_allowances.clone();
+                                let saved_bevels = old.edge_bevels.clone();
+                                let saved_strips = old.slant_strips.clone();
+                                let saved_surface = old.surface_face;
+                                let saved_edge_order = old.edge_order_override;
+                                let saved_route_ov = old.route_override;
+                                let saved_qty = old.csv_enrichment.qty;
+                                let saved_disabled = old.program.disabled_ops.clone();
+
+                                for xf in &saved_xforms {
+                                    reloaded.apply_transform(*xf, &conv_opts);
+                                }
+                                if saved_edge_manual.iter().any(|&m| m) {
+                                    for i in 0..4 {
+                                        if saved_edge_manual[i] {
+                                            let face = (i + 1) as u8;
+                                            reloaded.program.edges.set(face, saved_edges.get(face));
+                                            reloaded.dxf_program.edges.set(face, saved_edges.get(face));
+                                            reloaded.edge_manual[i] = true;
+                                        }
+                                    }
+                                } else if saved_edges.active_count() > 0
+                                    && reloaded.program.edges.active_count() == 0
+                                {
+                                    reloaded.program.edges = saved_edges.clone();
+                                    reloaded.dxf_program.edges = saved_edges;
+                                }
+                                reloaded.csv_enrichment = saved_csv_enr;
+                                reloaded.csv_enrichment.qty = saved_qty;
+                                reloaded.edge_allowances = saved_allowances;
+                                reloaded.edge_bevels = saved_bevels;
+                                reloaded.slant_strips = saved_strips;
+                                reloaded.surface_face = saved_surface;
+                                reloaded.edge_order_override = saved_edge_order;
+                                reloaded.route_override = saved_route_ov;
+                                let op_len = reloaded.program.operations.len();
+                                reloaded.program.disabled_ops = saved_disabled
+                                    .into_iter()
+                                    .filter(|&i| i < op_len)
+                                    .collect();
+                                reloaded.dxf_program.disabled_ops =
+                                    reloaded.program.disabled_ops.clone();
+                                let name = reloaded.program.name.clone();
+                                *old = reloaded;
+                                self.set_status(format!("Przeładowano model STEP: {name}"));
+                            }
+                        }
+                        Err(e) => {
+                            self.set_status(format!("Błąd przeładowania STEP: {e}"));
+                        }
+                    }
+                }
+            } else if do_delete_panel {
+                if p_idx < self.panels.len() {
+                    self.push_undo("usunięcie formatki z listy");
+                    let removed = self.panels.remove(p_idx);
+                    if self.panels.is_empty() {
+                        self.selected_idx = 0;
+                        self.selection = None;
+                    } else if self.selected_idx >= self.panels.len() {
+                        self.selected_idx = self.panels.len() - 1;
+                    }
+                    self.set_status(format!("Usunięto formatkę z listy: {}", removed.program.name));
+                }
+            } else if do_rot_cw {
                 self.push_undo("obrót formatki +90°");
                 let opts = self.cfg.to_convert_options();
                 if let Some(p) = self.panels.get_mut(p_idx) {

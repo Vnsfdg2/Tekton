@@ -85,7 +85,7 @@ pub struct BiesseLabelExportOptions {
     pub biesse_base_dir: String,
     /// Nazwa definicji etykiety w Biesse (domyślnie `ACRON_01`).
     pub label_name: String,
-    /// Nazwa układu LEdit (domyślnie `ACRON_1`).
+    /// Nazwa układu LEdit (domyślnie `ACRON_3`).
     pub layout_name: String,
     /// Szerokość etykiety w mm (domyślnie `100.0`).
     pub label_width_mm: f64,
@@ -105,7 +105,7 @@ impl Default for BiesseLabelExportOptions {
             project_name: "NESTING".to_string(),
             biesse_base_dir: r"C:\WNC\home\d_xnc\p_p\prog\bNest".to_string(),
             label_name: "ACRON_01".to_string(),
-            layout_name: "ACRON_2".to_string(),
+            layout_name: "ACRON_3".to_string(),
             label_width_mm: 100.0,
             label_height_mm: 80.0,
             manual_meta: BiesseManualMeta::default(),
@@ -1211,6 +1211,14 @@ fn render_drwp_image(entry: &DrwpEntry<'_>, gfx: &StickerGraphicParams) -> RgbIm
     let px1 = margin + pw;
     let py1 = margin + ph;
 
+    let max_px = pw.max(ph) as f64;
+    let drill_line_th = ((max_px / 350.0).round() as i32).clamp(2, 5);
+    let min_small_drill_r_px = if max_px > 350.0 {
+        (max_px * 0.0085).max(2.5)
+    } else {
+        2.0
+    };
+
     let map_pt_f = |x: f64, y: f64| -> (f64, f64) {
         let lx = if entry.reflected { w - x } else { x };
         let ix = px0 as f64 + lx * scale;
@@ -1256,10 +1264,11 @@ fn render_drwp_image(entry: &DrwpEntry<'_>, gfx: &StickerGraphicParams) -> RgbIm
                             }
                         }
                         let _ = layer;
+                        let side_th = if is_side_drill { drill_line_th } else { 2 };
                         for k in 0..pts.len() {
                             let a = map_pt(pts[k][0], pts[k][1]);
                             let b = map_pt(pts[(k + 1) % pts.len()][0], pts[(k + 1) % pts.len()][1]);
-                            draw_thick_line(&mut img, a.0, a.1, b.0, b.1, 2, black);
+                            draw_thick_line(&mut img, a.0, a.1, b.0, b.1, side_th, black);
                         }
                     }
                 }
@@ -1273,11 +1282,12 @@ fn render_drwp_image(entry: &DrwpEntry<'_>, gfx: &StickerGraphicParams) -> RgbIm
                 }
                 DxfEntity::Circle { cx, cy, radius, .. } => {
                     let c = map_pt(*cx, *cy);
-                    let r_px = (*radius * scale).round().max(2.0) as i32;
                     if *radius * 2.0 <= 30.0 {
+                        let r_px = (*radius * scale).max(min_small_drill_r_px).round().max(2.0) as i32;
                         draw_filled_circle(&mut img, c.0, c.1, r_px, black);
                     } else {
-                        draw_circle_outline(&mut img, c.0, c.1, r_px, 2, black);
+                        let r_px = (*radius * scale).round().max(2.0) as i32;
+                        draw_circle_outline(&mut img, c.0, c.1, r_px, drill_line_th, black);
                     }
                 }
             }
@@ -1934,18 +1944,28 @@ fn write_labeling_block(
     let _ = writeln!(out, "{indent}</Labeling>");
 }
 
+fn resolve_qr_part_code(meta: &CsvPartMeta) -> String {
+    let code = sanitize_label_field(&meta.cabinet_no);
+    if code.is_empty() {
+        "000000".to_string()
+    } else {
+        code
+    }
+}
+
 fn write_custom_info_xml(out: &mut String, meta: &CsvPartMeta, inline: bool) {
     let tmpl = if meta.template_name.is_empty() {
         "FORMATKA_WIOR"
     } else {
         meta.template_name.as_str()
     };
+    let qr_code = resolve_qr_part_code(meta);
     let pairs = [
         ("CLIENT", sanitize_label_field(&meta.client)),
         ("ORDER_ID", sanitize_label_field(&meta.order_id)),
         ("CUSTOM_DESCR_4", sanitize_label_field(tmpl)),
         ("CUSTOM_DESCR_3", sanitize_label_field(&meta.order_no)),
-        ("CUSTOM_DESCR_5", sanitize_label_field(&meta.cabinet_no)),
+        ("CUSTOM_DESCR_5", qr_code),
         ("CUSTOM_DESCR_7", sanitize_label_field(&meta.actual_material)),
         ("CUSTOM_DESCR_8", sanitize_label_field(&meta.file_name)),
         ("CUSTOM_DESCR_9", sanitize_label_field(&meta.cabinet_no)),
@@ -2573,11 +2593,12 @@ fn build_cutlist_lbl_xml(
             fmt_coord(entry.width),
             fmt_coord(entry.thickness)
         );
+        let qr_code = resolve_qr_part_code(&entry.meta);
         let _ = write!(
             xml,
             "  <Part id=\"P{id}\" qMin=\"{}\" L=\"{}\" W=\"{}\" MatNo=\"1\" Material=\"{}\" \
              Draw_1=\"{}\" Draw_2=\"{}\" Draw_3=\"{}\" IDesc=\"P{id}\" InfoDraw_1=\"{}\" InfoDraw_2=\"{}\" \
-             ClientNest=\"{}\" JobNest=\"{}\" CabInfo=\"{}\" CabCode=\"{}\" StackingLayout=\"\" \
+             ClientNest=\"{}\" JobNest=\"{}\" CabInfo=\"{}\" CabCode=\"{}\" StackingLayout=\"{}\" \
              MatEdgeUp=\"{}\" MatEdgeLo=\"{}\" MatEdgeL=\"{}\" MatEdgeR=\"{}\" ComplPrgName01=\"\" />\r\n",
             entry.total_qty,
             fmt_coord(entry.length),
@@ -2592,6 +2613,7 @@ fn build_cutlist_lbl_xml(
             xml_escape(&sanitize_label_field(&entry.meta.order_id)),
             xml_escape(&sanitize_label_field(tmpl)),
             xml_escape(&sanitize_label_field(&entry.meta.order_no)),
+            xml_escape(&qr_code),
             xml_escape(&sanitize_label_field(&entry.meta.actual_material)),
             xml_escape(&sanitize_label_field(&entry.meta.file_name)),
             xml_escape(&sanitize_label_field(&entry.meta.cabinet_no)),
@@ -2947,7 +2969,7 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
             project_name: "TEST_ACRON_01".to_string(),
             biesse_base_dir: r"C:\WNC\home\d_xnc\p_p\prog\bNest".to_string(),
             label_name: "ACRON_01".to_string(),
-            layout_name: "ACRON_2".to_string(),
+            layout_name: "ACRON_3".to_string(),
             label_width_mm: 100.0,
             label_height_mm: 80.0,
             manual_meta: BiesseManualMeta::default(),
@@ -3008,7 +3030,7 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
         assert!(lbl.contains(r#"MatEdgeLo="S1_03_Bok_prawy""#));
         assert!(lbl.contains(r#"MatEdgeL="S1_03""#));
         assert!(lbl.contains(r#"<Solution NPatterns="2">"#));
-        assert!(lbl.contains(r#"<Labeling LabelLayout="ACRON_2" PrintDrop="0" PrintPattern="0" />"#));
+        assert!(lbl.contains(r#"<Labeling LabelLayout="ACRON_3" PrintDrop="0" PrintPattern="0" />"#));
 
         // Test sanityzacji 40 znaków i znaków specjalnych
         let san = sanitize_label_field("wycięcie 170 × 225 mm – otwór/kabli (bardzo długi opis testowy)");
@@ -3376,15 +3398,76 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
         assert!(stats.graphics_dir.join("Badge_PUSTY.jpg").exists());
 
         let lbl = fs::read_to_string(&stats.lbl_xml_path).unwrap();
-        assert!(lbl.contains(r#"LabelLayout="ACRON_2""#));
+        assert!(lbl.contains(r#"LabelLayout="ACRON_3""#));
         assert!(lbl.contains(r#"Draw_2=".bNest\PREFIX_PROJEKTU\Badge_2K2D.jpg""#));
         assert!(lbl.contains(r#"Draw_3=".bNest\PREFIX_PROJEKTU\Badge_OP_UWAGA_NADDATEK_2X_ZACIECIE.jpg""#));
         assert!(lbl.contains(r#"Draw_3=".bNest\PREFIX_PROJEKTU\Badge_PUSTY.jpg""#));
+        assert!(lbl.contains(r#"StackingLayout="S1_01""#));
         assert!(!lbl.contains(r#"CabCode="PREFIX_PROJEKTU""#));
+
+        let mno = fs::read_to_string(&stats.mno_path).unwrap();
+        assert!(mno.contains(r#"name="CUSTOM_DESCR_5" value="S1_01""#));
+        assert_eq!(
+            resolve_qr_part_code(&CsvPartMeta::default()),
+            "000000"
+        );
 
         let bat = fs::read_to_string(stats.group_dir.join("Wgraj_Naklejki.bat")).unwrap();
         assert!(bat.contains("Badge_*.jpg"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scales_small_drills_proportionally_on_large_panels() {
+        let part = NestInputPart {
+            part_id: 9,
+            name: "LARGE_700x550".to_string(),
+            material_group: "BIALA 18".to_string(),
+            length: 700.0,
+            width: 550.0,
+            finish_length: None,
+            finish_width: None,
+            allowance_count: 0,
+            bevel_count: 0,
+            thickness: 18.0,
+            grain: GrainDirection::None,
+            quantity: 1,
+            outer_contour: vec![
+                [0.0, 0.0],
+                [700.0, 0.0],
+                [700.0, 550.0],
+                [0.0, 550.0],
+            ],
+            inner_holes: vec![],
+            nesting_cutout_bboxes: vec![],
+            area_mm2: 385_000.0,
+            is_rectangular: true,
+            has_slanted_edge: false,
+            has_asymmetric_ops: false,
+            mirror_override: None,
+            rotation_90_override: None,
+            edges: EdgeBanding::default(),
+            banded_outline: vec![],
+            route: None,
+            scene: DxfScene {
+                width_x: 700.0,
+                height_y: 550.0,
+                layers: vec![],
+                entities: vec![DxfEntity::Circle {
+                    layer: "WIERCENIE".to_string(),
+                    color_aci: Some(4),
+                    linetype: None,
+                    cx: 100.0,
+                    cy: 200.0,
+                    radius: 2.5,
+                }],
+            },
+        };
+        let (img, _) = render_part_sticker_preview_rgb(&part, false, &StickerGraphicParams::default());
+        // margin = 35; cx = 35 + 100 = 135; cy = 35 + (550 - 200) = 385
+        // Dla 700 px min_small_drill_r_px = 700 * 0.0085 = 5.95 -> r_px = 6 px (bez skalowania byłoby 3 px)
+        assert_eq!(img.get_pixel(135, 385).0, [0, 0, 0]);
+        assert_eq!(img.get_pixel(140, 385).0, [0, 0, 0]);
     }
 }

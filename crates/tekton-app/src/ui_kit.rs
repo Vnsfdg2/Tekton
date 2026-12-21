@@ -1699,6 +1699,7 @@ pub fn num_field_f64(
     let id = ui.make_persistent_id(id_salt);
     let edit_id = id.with("editing");
     let buf_id = id.with("buf");
+    let focus_once_id = id.with("focus_once");
 
     let mut is_editing = ui
         .ctx()
@@ -1713,11 +1714,28 @@ pub fn num_field_f64(
         let mut buf = ui
             .ctx()
             .data_mut(|d| d.get_temp::<String>(buf_id).unwrap_or_default());
+        let focus_once = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<bool>(focus_once_id).unwrap_or(false));
+        let te_id = id.with("te");
         let te = TextEdit::singleline(&mut buf)
+            .id(te_id)
             .desired_width(width)
             .font(FontId::monospace(FS_MD));
-        let resp = ui.add_sized([width, height], te);
-        resp.request_focus();
+        let mut output = te.show(ui);
+        let resp = output.response;
+        if focus_once {
+            resp.request_focus();
+            let char_len = buf.chars().count();
+            output.state.cursor.set_char_range(Some(
+                egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(char_len),
+                ),
+            ));
+            output.state.store(ui.ctx(), te_id);
+            ui.ctx().data_mut(|d| d.insert_temp(focus_once_id, false));
+        }
 
         let enter = ui.input(|i| i.key_pressed(Key::Enter));
         let esc = ui.input(|i| i.key_pressed(Key::Escape));
@@ -1755,6 +1773,7 @@ pub fn num_field_f64(
             ui.ctx().data_mut(|d| {
                 d.insert_temp(edit_id, true);
                 d.insert_temp(buf_id, init);
+                d.insert_temp(focus_once_id, true);
             });
             return false;
         }

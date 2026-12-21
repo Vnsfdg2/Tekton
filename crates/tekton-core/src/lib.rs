@@ -1718,7 +1718,7 @@ mod tests {
             true,
         );
         assert_eq!(updated, 1);
-        assert_eq!(doc.rows[0][25], "Wiertarka");
+        assert_eq!(doc.rows[0][9], "Wiertarka");
     }
 
     #[test]

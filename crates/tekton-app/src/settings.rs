@@ -666,7 +666,7 @@ impl SettingsDialogState {
                                                                     ui,
                                                                     row_w,
                                                                     "Szablon LEdit (LayoutName)",
-                                                                    "Atrybut LayoutName w pliku .mno/.xml (np. ACRON_1).",
+                                                                    "Atrybut LayoutName w pliku .mno/.xml (np. ACRON_3).",
                                                                     &mut cfg.nest_biesse_layout_name,
                                                                     &def.nest_biesse_layout_name,
                                                                 );

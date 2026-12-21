@@ -781,40 +781,27 @@ pub struct ProductionCsvPartInput {
 
 /// Tworzy kompletny produkcyjny dokument CSV (28 kolumn ERP) z listy formatek STEP/DXF/ręcznych.
 /// Oficjalne nazwy wszystkich 28 kolumn standardu produkcyjnego Tekton CSV (średnikowy, UTF-8 BOM).
-pub const TEKTON_STANDARD_CSV_HEADERS: [&str; 28] = [
-    "Typ",                // 1 (idx 0)  — FORMATKA_WIOR
-    "Dlugosc",            // 2 (idx 1)  — długość (LPX) [mm]
-    "Szerokosc",          // 3 (idx 2)  — szerokość (LPY) [mm]
-    "Grubosc",            // 4 (idx 3)  — grubość (LPZ) [mm]
-    "Ilosc",              // 5 (idx 4)  — ilość sztuk
-    "Opis",               // 6 (idx 5)  — opis / nazwa elementu
-    "Obrzeze_Gora",       // 7 (idx 6)
-    "Obrzeze_Dol",        // 8 (idx 7)
-    "Obrzeze_Lewo",       // 9 (idx 8)
-    "Obrzeze_Prawo",      // 10 (idx 9)
-    "Pomieszczenie",      // 11 (idx 10)
-    "Szafka",             // 12 (idx 11)
-    "Uwagi",              // 13 (idx 12) — komentarz / uwagi produkcyjne
-    "Nr_Zlecenia",        // 14 (idx 13) — numer zlecenia
-    "Rezerwa_1",          // 15 (idx 14)
-    "Rezerwa_2",          // 16 (idx 15)
-    "Typ_Plyty",          // 17 (idx 16) — WIOROWA / MDF / HDF
-    "Klient",             // 18 (idx 17) — klient / projekt
-    "Rezerwa_3",          // 19 (idx 18)
-    "Rezerwa_4",          // 20 (idx 19)
-    "Rezerwa_5",          // 21 (idx 20)
-    "Sloj",               // 22 (idx 21) — 0/1 kierunek usłojenia
-    "Zakladka",           // 23 (idx 22) — kod oklejania 2K2D / 2D2K
-    "Faktyczny_Material", // 24 (idx 23) — dekor / materiał płyty
-    "Nr_Szafki",          // 25 (idx 24) — pełny kod formatki (S1_03, SZ-06-12...)
-    "Wiercenia",          // 26 (idx 25) — trasa CNC / wiercenia
-    "Obrot_Nesting",      // 27 (idx 26)
-    "Nazwa_Pliku",        // 28 (idx 27) — pełna nazwa pliku STEP bez rozszerzenia
+pub const TEKTON_STANDARD_CSV_HEADERS: [&str; 16] = [
+    "Nr_Szafki",          // 0  — krótki kod formatki (S05_09, SZ-03-01...)
+    "Dlugosc",            // 1  — długość (LPX) [mm]
+    "Szerokosc",          // 2  — szerokość (LPY) [mm]
+    "Grubosc",            // 3  — grubość (LPZ) [mm]
+    "Ilosc",              // 4  — ilość sztuk
+    "Zakladka",           // 5  — kod oklejania 2K2D / 2D2K / 0D0K
+    "Faktyczny_Material", // 6  — materiał płyty
+    "Dekor",              // 7  — osobny dekor / obrzeże (rozdziela obrzeża w zestawieniu)
+    "Sloj",               // 8  — 0/1 kierunek usłojenia
+    "Wiercenia",          // 9  — trasa CNC (Wiertarka / Wiercenie Nesting / Tylko rozkrój)
+    "Opis",               // 10 — opis / nazwa elementu
+    "Szafka",             // 11 — numer/nazwa szafki
+    "Pomieszczenie",      // 12 — pomieszczenie
+    "Klient",             // 13 — klient / projekt
+    "Nr_Zlecenia",        // 14 — numer zlecenia / zamówienia
+    "Nazwa_Pliku",        // 15 — pełna nazwa pliku STEP bez rozszerzenia
 ];
 
-/// Buduje standardowy 28-kolumnowy produkcyjny dokument CSV z załadowanych formatek.
-/// W kolumnie 25 (`Nr_Szafki`) zapisuje pełny kod formatki (np. `S1_03`, `SZ-06-12`, `SZ2-50`),
-/// a w kolumnie 28 (`Nazwa_Pliku`) pełną nazwę pliku bez rozszerzenia.
+/// Buduje zwarty standardowy 16-kolumnowy dokument CSV Tekton z załadowanych formatek
+/// (bez pustych kolumn rezerwowych i kolumn tylko pod nesting maszyny).
 pub fn build_production_csv_from_parts(
     parts: &[ProductionCsvPartInput],
     client: &str,
@@ -843,11 +830,6 @@ pub fn build_production_csv_from_parts(
         let stem = strip_known_ext(&p.file_name).to_string();
         let full_code = pat.extract(&stem);
         let mat_clean = p.material.trim();
-        let mat_base = if mat_clean.to_ascii_uppercase().contains("MDF") {
-            "MDF"
-        } else {
-            "WIOROWA"
-        };
         let zakladka = crate::edge_code::format_edge_code(
             &stem,
             &p.banded_outline,
@@ -859,26 +841,28 @@ pub fn build_production_csv_from_parts(
         )
         .code;
 
-        let mut rec = vec![String::new(); 28];
-        rec[0] = "FORMATKA_WIOR".to_string();
-        rec[1] = fmt_csv_num_clean(p.length);
-        rec[2] = fmt_csv_num_clean(p.width);
-        rec[3] = fmt_csv_num_clean(p.thickness);
-        rec[4] = p.quantity.to_string();
-        rec[5] = stem.clone();
-        rec[13] = order_no.trim().to_string();
-        rec[16] = mat_base.to_string();
-        rec[17] = client.trim().to_string();
-        rec[21] = "0".to_string();
-        rec[22] = zakladka;
-        rec[23] = mat_clean.to_string();
-        rec[24] = full_code; // Kolumna 25: Nr_Szafki = pełny kod formatki (S1_03, SZ-06-12...)
-        rec[25] = match p.route {
+        let route_str = match p.route {
             Some(r) => r.csv_label().to_string(),
             None => if p.has_drills { "TAK" } else { "NIE" }.to_string(),
         };
-        rec[26] = "0".to_string();
-        rec[27] = stem; // Kolumna 28: Nazwa_Pliku (pełna nazwa bez zmian)
+        let rec = vec![
+            full_code,                       // 0: Nr_Szafki (kod formatki)
+            fmt_csv_num_clean(p.length),     // 1: Dlugosc
+            fmt_csv_num_clean(p.width),      // 2: Szerokosc
+            fmt_csv_num_clean(p.thickness),  // 3: Grubosc
+            p.quantity.to_string(),          // 4: Ilosc
+            zakladka,                        // 5: Zakladka (kod obrzeży)
+            mat_clean.to_string(),           // 6: Faktyczny_Material
+            String::new(),                   // 7: Dekor (do ręcznego rozdzielenia obrzeży)
+            "0".to_string(),                 // 8: Sloj
+            route_str,                       // 9: Wiercenia (trasa CNC)
+            stem.clone(),                    // 10: Opis
+            String::new(),                   // 11: Szafka
+            String::new(),                   // 12: Pomieszczenie
+            client.trim().to_string(),       // 13: Klient
+            order_no.trim().to_string(),     // 14: Nr_Zlecenia
+            stem,                            // 15: Nazwa_Pliku
+        ];
         rows.push(rec);
     }
 

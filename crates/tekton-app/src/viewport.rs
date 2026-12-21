@@ -1722,6 +1722,10 @@ pub fn draw_cad_viewport(
                     })
                 }
             }
+        } else if !is_parts_csv_stage && op.op_target() == OpTarget::Nesting {
+            // W trybie WIERTARKA operacje przypisane wyłącznie do Nestingu są wyszarzone/przygaszone
+            // (nie trafiają do programu SCX).
+            Some(Color32::from_rgba_unmultiplied(56, 189, 248, 95))
         } else {
             None
         };
@@ -2306,10 +2310,12 @@ pub fn draw_cad_viewport(
             Operation::ContourCut {
                 chain, scrap_poly, ..
             } => {
-                let show_contour_overlay = !is_parts_csv_stage
-                    || assign_active
-                    || is_disabled
-                    || eff_target == OpTarget::DrillScx;
+                // Podcięcie konturu (ContourCut):
+                // - w trybie `Operacje` rysujemy zawsze wg koloru przypisania (błękitny/żółty/szary),
+                // - w trybie `WIERTARKA` i `FORMATKA` pokazujemy nakładkę żółtą TYLKO wtedy, gdy podcięcie
+                //   faktycznie jest ustawione na `DrillScx` (albo jest dezaktywowane).
+                let show_contour_overlay =
+                    assign_active || is_disabled || eff_target == OpTarget::DrillScx;
                 let pts: Vec<Pos2> = tessellate_open_chain(chain, 6.0)
                     .iter()
                     .map(|q| Pos2::new(sx(q[0]), sy(q[1])))
