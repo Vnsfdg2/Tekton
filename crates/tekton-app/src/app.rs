@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use crate::cix_ui::NestSubView;
-use crate::csv_viewer::{CsvViewerAction, CsvViewerModal};
+use crate::order_viewer::{CsvViewerAction, CsvViewerModal};
 use crate::layers::{self, LayerDock, LayerState};
 use crate::pairing_modal::{
     PairingCsvEntry, PairingModalAction, PairingModalState, draw_pairing_modal,
@@ -2732,6 +2732,73 @@ impl eframe::App for NanxingStudioApp {
             }
             CsvViewerAction::RequestLoadCsv => {
                 self.open_csv_edges_dialog();
+            }
+            CsvViewerAction::SyncOrders(sync_rows) => {
+                let mut synced_panels = 0usize;
+                let mut synced_nest = 0usize;
+                for sr in &sync_rows {
+                    let sr_stem = sr.file_stem.trim().to_ascii_lowercase();
+                    let sr_code = sr.code.trim().to_ascii_lowercase();
+                    let panel_opt = self.panels.iter_mut().find(|p| {
+                        let ps = p.file_stem.trim().to_ascii_lowercase();
+                        if !sr_stem.is_empty() && ps == sr_stem {
+                            return true;
+                        }
+                        if !sr_code.is_empty() {
+                            if p.csv_enrichment
+                                .code
+                                .as_deref()
+                                .is_some_and(|c| c.trim().eq_ignore_ascii_case(&sr_code))
+                            {
+                                return true;
+                            }
+                            if tekton_core::step_csv_pairing::extract_part_code(&p.file_stem)
+                                .eq_ignore_ascii_case(&sr_code)
+                            {
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    if let Some(p) = panel_opt {
+                        p.csv_enrichment.qty = Some(sr.qty.max(1));
+                        if !sr.code.trim().is_empty() {
+                            p.csv_enrichment.code = Some(sr.code.trim().to_string());
+                        }
+                        if !sr.description.trim().is_empty() {
+                            p.csv_enrichment.description = Some(sr.description.trim().to_string());
+                        }
+                        if !sr.edge_code.trim().is_empty() {
+                            p.csv_enrichment.edge_code = Some(sr.edge_code.trim().to_string());
+                        }
+                        if !sr.material.trim().is_empty() {
+                            p.program.material = Some(sr.material.trim().to_string());
+                            p.dxf_program.material = Some(sr.material.trim().to_string());
+                        }
+                        if let Some(gr) = sr.grain {
+                            p.program.grain = gr;
+                            p.dxf_program.grain = gr;
+                        }
+                        if let Some(rt) = sr.route {
+                            p.route_override = Some(rt);
+                        }
+                        synced_panels += 1;
+
+                        let ov = self
+                            .nesting
+                            .step_overrides
+                            .entry(p.file_stem.clone())
+                            .or_default();
+                        ov.quantity = sr.qty.max(1);
+                        if let Some(gr) = sr.grain {
+                            ov.grain_override = Some(gr);
+                        }
+                        synced_nest += 1;
+                    }
+                }
+                self.set_status(format!(
+                    "Zsynchronizowano {synced_panels} formatek (Formatka + Nesting: {synced_nest} poz.)"
+                ));
             }
             CsvViewerAction::None => {}
         }

@@ -125,7 +125,14 @@ pub fn detect_panel_program_raw(
         };
 
         if g.axis.z.abs() > 0.99 {
-            if let Some(op) = classify_vertical_hole(g, eff_dia, solid.thickness, opts) {
+            if let Some(op) = classify_vertical_hole(
+                g,
+                eff_dia,
+                solid.thickness,
+                &groups,
+                &solid.planes,
+                opts,
+            ) {
                 used_group_idx[idx] = true;
                 mark_circular_floor_plane(
                     &solid.planes,
@@ -1595,6 +1602,8 @@ fn classify_vertical_hole(
     g: &CylinderGroup,
     dia: f64,
     thickness: f64,
+    all_groups: &[CylinderGroup],
+    planes: &[StepPlaneFace],
     opts: &ConvertOptions,
 ) -> Option<Operation> {
     if g.vertices.is_empty() {
@@ -1607,8 +1616,75 @@ fn classify_vertical_hole(
         .map(|v| v.z)
         .fold(f64::NEG_INFINITY, f64::max);
 
-    let touches_top = (z_max - thickness).abs() < 0.6;
-    let touches_bot = z_min.abs() < 0.6;
+    let mut touches_top = (z_max - thickness).abs() < 0.6;
+    let mut touches_bot = z_min.abs() < 0.6;
+
+    // Obsługa otworów stopniowanych (np. Ø5 w pogłębieniu Ø10 pod łeb śruby) oraz otworów w dnie kieszeni:
+    // jeśli walec nie dotyka bezpośrednio górnej/dolnej powierzchni płyty, ale styka się z dnem
+    // większego współosiowego otworu albo poziomej kieszeni po tej samej stronie, dziedziczy jej powierzchnię wejścia.
+    if !touches_top {
+        let has_top_parent_cyl = all_groups.iter().any(|other| {
+            other.axis.z.abs() > 0.99
+                && other.radius > g.radius + 0.1
+                && (other.origin.x - g.origin.x).hypot(other.origin.y - g.origin.y) <= 0.5
+                && !other.vertices.is_empty()
+                && {
+                    let oz_min = other.vertices.iter().map(|v| v.z).fold(f64::INFINITY, f64::min);
+                    let oz_max = other
+                        .vertices
+                        .iter()
+                        .map(|v| v.z)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    (oz_max - thickness).abs() < 0.6 && (oz_min - z_max).abs() < 0.6
+                }
+        });
+        let has_top_pocket_floor = !has_top_parent_cyl
+            && planes.iter().any(|pl| {
+                pl.outward_normal.z > 0.95
+                    && (pl.origin.z - z_max).abs() < 0.6
+                    && pl.outer_loop_2d.as_ref().is_some_and(|lp| {
+                        g.origin.x >= lp.bbox.0 - 0.5
+                            && g.origin.x <= lp.bbox.2 + 0.5
+                            && g.origin.y >= lp.bbox.1 - 0.5
+                            && g.origin.y <= lp.bbox.3 + 0.5
+                    })
+            });
+        if has_top_parent_cyl || has_top_pocket_floor {
+            touches_top = true;
+        }
+    }
+
+    if !touches_bot {
+        let has_bot_parent_cyl = all_groups.iter().any(|other| {
+            other.axis.z.abs() > 0.99
+                && other.radius > g.radius + 0.1
+                && (other.origin.x - g.origin.x).hypot(other.origin.y - g.origin.y) <= 0.5
+                && !other.vertices.is_empty()
+                && {
+                    let oz_min = other.vertices.iter().map(|v| v.z).fold(f64::INFINITY, f64::min);
+                    let oz_max = other
+                        .vertices
+                        .iter()
+                        .map(|v| v.z)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    oz_min.abs() < 0.6 && (oz_max - z_min).abs() < 0.6
+                }
+        });
+        let has_bot_pocket_floor = !has_bot_parent_cyl
+            && planes.iter().any(|pl| {
+                pl.outward_normal.z < -0.95
+                    && (pl.origin.z - z_min).abs() < 0.6
+                    && pl.outer_loop_2d.as_ref().is_some_and(|lp| {
+                        g.origin.x >= lp.bbox.0 - 0.5
+                            && g.origin.x <= lp.bbox.2 + 0.5
+                            && g.origin.y >= lp.bbox.1 - 0.5
+                            && g.origin.y <= lp.bbox.3 + 0.5
+                    })
+            });
+        if has_bot_parent_cyl || has_bot_pocket_floor {
+            touches_bot = true;
+        }
+    }
 
     if touches_top && touches_bot {
         return Some(Operation::VerticalDrill {
@@ -2075,5 +2151,70 @@ fn flip_operations_around_y(ops: &mut [Operation], length: f64, thickness: f64) 
                 reverse_loop_after_reflection(scrap_poly);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod multi_level_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn counterbored_hole_and_multi_level_pocket_on_s01_04() {
+        let p = Path::new(r"f:\User\vnsfdg2\Documents\Solid_Dock\STEP\S01_04_18x313x201.step");
+        if !p.is_file() {
+            return;
+        }
+        let loaded = crate::load_step_panel(p, &ConvertOptions::default()).unwrap();
+        let ops = &loaded.program.operations;
+
+        // 1. Otwór stopniowany Ø5 w pogłębieniu Ø10: Ø10 ślepy na Face 5, Ø5 PRZELOTOWY na Face 5 (nie Face 6!)
+        let has_d10_f5 = ops.iter().any(|op| {
+            matches!(
+                op,
+                Operation::VerticalDrill {
+                    face: 5,
+                    diameter,
+                    is_through: false,
+                    ..
+                } if (*diameter - 10.0).abs() < 0.2
+            )
+        });
+        let has_d5_through_f5 = ops.iter().any(|op| {
+            matches!(
+                op,
+                Operation::VerticalDrill {
+                    face: 5,
+                    diameter,
+                    is_through: true,
+                    ..
+                } if (*diameter - 5.0).abs() < 0.2
+            )
+        });
+        let any_face6 = ops.iter().any(|op| match op {
+            Operation::VerticalDrill { face, .. }
+            | Operation::MillPocket { face, .. }
+            | Operation::Groove { face, .. } => *face == 6,
+            _ => false,
+        });
+        assert!(has_d10_f5, "Otwór pogłębiający Ø10 powinien być wykryty na Face 5");
+        assert!(
+            has_d5_through_f5,
+            "Otwór Ø5 w pogłębieniu Ø10 powinien być wykryty jako PRZELOTOWY na Face 5"
+        );
+        assert!(
+            !any_face6,
+            "Brak operacji na Face 6 po prawidłowym rozpoznaniu przelotowego Ø5"
+        );
+
+        // 2. Wielopoziomowa kieszeń: poziom 4 mm oraz głębszy 15 mm na Face 5
+        let has_4mm = ops.iter().any(|op| {
+            matches!(op, Operation::MillPocket { face: 5, depth, .. } if (*depth - 4.0).abs() < 0.2)
+        });
+        let has_15mm = ops.iter().any(|op| {
+            matches!(op, Operation::MillPocket { face: 5, depth, .. } if (*depth - 15.0).abs() < 0.2)
+        });
+        assert!(has_4mm, "Płytszy poziom kieszeni 4 mm powinien być wykryty");
+        assert!(has_15mm, "Głębszy poziom kieszeni 15 mm powinien być wykryty");
     }
 }

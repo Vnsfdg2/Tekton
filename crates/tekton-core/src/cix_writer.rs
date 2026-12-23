@@ -579,10 +579,19 @@ pub fn extract_sheet_cix_ops(
                         if !transformed.is_dashed() && opts.export_grooves {
                             let dp = parsed_dp
                                 .unwrap_or_else(|| (thickness_mm * 0.5).clamp(4.0, 12.0));
+                            let cw_final = if circle_dia_opt.is_none() {
+                                extend_blind_groove_past_part_edges(
+                                    &cw,
+                                    &inst.transformed_contour,
+                                    BLIND_GROOVE_EDGE_EXTENSION_MM,
+                                )
+                            } else {
+                                cw
+                            };
                             summary.grooves.push(CixGrooveOp {
                                 part_name: inst.name.clone(),
                                 layer: layer.to_string(),
-                                cw_points: cw,
+                                cw_points: ensure_cw_loop(cw_final),
                                 depth_mm: dp,
                                 tnm: opts.groove_tnm.clone(),
                             });
@@ -646,6 +655,107 @@ pub fn extract_sheet_cix_ops(
     }
 
     summary
+}
+
+/// Domyślne przedłużenie nieprzelotowego rowka / kieszeni w CIX poza krawędź formatki (połowa kerfu 14 mm).
+const BLIND_GROOVE_EDGE_EXTENSION_MM: f64 = 7.0;
+
+fn point_to_segment_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-9 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+    let qx = a[0] + t * dx;
+    let qy = a[1] + t * dy;
+    (p[0] - qx).hypot(p[1] - qy)
+}
+
+/// Przedłuża o `ext_mm` na zewnątrz krawędzie nieprzelotowego rowka / kieszeni,
+/// które stykają się z obrysem zewnętrznym formatki `part_contour`.
+/// Działa dla dowolnego kąta obrotu formatki na płycie (rowek przelotowy na 2 końcach,
+/// kieszeń pod profil otwarta z 1 strony, wręg narożny). Kieszenie wewnętrzne pozostają bez zmian.
+fn extend_blind_groove_past_part_edges(
+    groove_pts: &[[f64; 2]],
+    part_contour: &[[f64; 2]],
+    ext_mm: f64,
+) -> Vec<[f64; 2]> {
+    let gn = groove_pts.len();
+    let pn = part_contour.len();
+    if gn < 3 || pn < 3 || ext_mm <= 1e-4 {
+        return groove_pts.to_vec();
+    }
+
+    let part_area = polygon_signed_area(part_contour);
+    if part_area.abs() < 1e-3 {
+        return groove_pts.to_vec();
+    }
+    // Dla konturu CCW (area > 0) normalna zewnętrzna krawędzi (dx, dy) to (dy, -dx);
+    // dla CW (area < 0) to (-dy, dx).
+    let out_sign = if part_area > 0.0 { 1.0_f64 } else { -1.0_f64 };
+
+    let mut part_edges: Vec<([f64; 2], [f64; 2], [f64; 2])> = Vec::with_capacity(pn);
+    for i in 0..pn {
+        let p0 = part_contour[i];
+        let p1 = part_contour[(i + 1) % pn];
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let len = dx.hypot(dy);
+        if len < 0.5 {
+            continue;
+        }
+        let nx = out_sign * (dy / len);
+        let ny = out_sign * (-dx / len);
+        part_edges.push((p0, p1, [nx, ny]));
+    }
+    if part_edges.is_empty() {
+        return groove_pts.to_vec();
+    }
+
+    let tol = 1.0_f64;
+    let mut vert_normals: Vec<Vec<[f64; 2]>> = vec![Vec::new(); gn];
+
+    for i in 0..gn {
+        let j = (i + 1) % gn;
+        let a = groove_pts[i];
+        let b = groove_pts[j];
+        if (b[0] - a[0]).hypot(b[1] - a[1]) < 0.5 {
+            continue;
+        }
+        for &(p0, p1, out_n) in &part_edges {
+            if point_to_segment_dist(a, p0, p1) <= tol && point_to_segment_dist(b, p0, p1) <= tol {
+                for &vi in &[i, j] {
+                    let exists = vert_normals[vi]
+                        .iter()
+                        .any(|n| n[0] * out_n[0] + n[1] * out_n[1] > 0.98);
+                    if !exists {
+                        vert_normals[vi].push(out_n);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    groove_pts
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            if vert_normals[i].is_empty() {
+                p
+            } else {
+                let mut sx = 0.0_f64;
+                let mut sy = 0.0_f64;
+                for n in &vert_normals[i] {
+                    sx += n[0] * ext_mm;
+                    sy += n[1] * ext_mm;
+                }
+                [p[0] + sx, p[1] + sy]
+            }
+        })
+        .collect()
 }
 
 /// Grupuje wiercenia `B_GEO` według tego samego wiertła (`tnm`), trybu przelotu i głębokości,
@@ -1704,5 +1814,47 @@ mod tests {
         assert!(summary.ref_geoms.iter().any(|g| matches!(g, CixRefGeom::Circle { .. })));
         assert!(summary.ref_geoms.iter().any(|g| matches!(g, CixRefGeom::ClosedPolyline { .. })));
         assert!(summary.ref_geoms.iter().any(|g| matches!(g, CixRefGeom::OpenPolyline { .. })));
+    }
+
+    #[test]
+    fn blind_groove_touching_part_edges_extends_7mm_outward() {
+        let part_ccw = vec![[100.0, 50.0], [800.0, 50.0], [800.0, 450.0], [100.0, 450.0]];
+
+        // 1. Rowek od lewej do prawej krawędzi (700 mm) -> przedłużenie z obu stron o 7 mm
+        let full_groove = vec![[100.0, 62.0], [100.0, 66.0], [800.0, 66.0], [800.0, 62.0]];
+        let ext_full = extend_blind_groove_past_part_edges(&full_groove, &part_ccw, 7.0);
+        let min_x = ext_full.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        let max_x = ext_full.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+        let min_y = ext_full.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let max_y = ext_full.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_x - 93.0).abs() < 1e-6);
+        assert!((max_x - 807.0).abs() < 1e-6);
+        assert!((min_y - 62.0).abs() < 1e-6);
+        assert!((max_y - 66.0).abs() < 1e-6);
+
+        // 2. Kieszeń otwarta tylko na lewej krawędzi -> przedłużona tylko w lewo o 7 mm
+        let one_side = vec![[100.0, 100.0], [100.0, 116.0], [500.0, 116.0], [500.0, 100.0]];
+        let ext_one = extend_blind_groove_past_part_edges(&one_side, &part_ccw, 7.0);
+        let min_x1 = ext_one.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        let max_x1 = ext_one.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_x1 - 93.0).abs() < 1e-6);
+        assert!((max_x1 - 500.0).abs() < 1e-6);
+
+        // 3. Wręg wzdłuż górnej krawędzi (styka się z lewą, górną i prawą krawędzią)
+        let rabbet = vec![[100.0, 440.0], [100.0, 450.0], [800.0, 450.0], [800.0, 440.0]];
+        let ext_rab = extend_blind_groove_past_part_edges(&rabbet, &part_ccw, 7.0);
+        let r_min_x = ext_rab.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        let r_max_x = ext_rab.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+        let r_min_y = ext_rab.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let r_max_y = ext_rab.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((r_min_x - 93.0).abs() < 1e-6);
+        assert!((r_max_x - 807.0).abs() < 1e-6);
+        assert!((r_min_y - 440.0).abs() < 1e-6);
+        assert!((r_max_y - 457.0).abs() < 1e-6);
+
+        // 4. Wewnętrzna kieszeń (nie dotyka obrysu) -> bez zmian
+        let interior = vec![[200.0, 150.0], [200.0, 200.0], [350.0, 200.0], [350.0, 150.0]];
+        let ext_int = extend_blind_groove_past_part_edges(&interior, &part_ccw, 7.0);
+        assert_eq!(ext_int, interior);
     }
 }

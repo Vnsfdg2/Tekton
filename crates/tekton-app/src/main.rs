@@ -2,7 +2,7 @@
 
 mod app;
 mod cix_ui;
-mod csv_viewer;
+mod order_viewer;
 mod export_modal;
 mod layers;
 mod mill_dialog;
