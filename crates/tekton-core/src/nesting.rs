@@ -320,7 +320,7 @@ pub fn effective_step_material(loaded: &LoadedStepPanel) -> &str {
     if loaded.surface_face != crate::step_csv_pairing::SurfaceFace::None {
         return "Akryl";
     }
-    "Płyta"
+    "Brak"
 }
 
 impl NestInputPart {
@@ -2565,7 +2565,10 @@ fn pack_material_group<F: FnMut(NestResult)>(
         *avail_stock = unused_stock;
 
         // c) Standardowe płyty bazowe dla wszystkich pozostałych formatek prostokątnych
-        if stock_mode != GroupStockMode::RemnantsOnly {
+        //    (jeśli w grupie czeka nieprostokątna resztka z DXF np. w kształcie L, najpierw oddajemy formatki
+        //     do kroku 2c silnika wielokątowego, aby resztka L została użyta przed nowymi pełnymi płytami!)
+        let has_non_rect_stock = avail_stock.iter().any(|st| !st.is_rectangular);
+        if stock_mode != GroupStockMode::RemnantsOnly && !has_non_rect_stock {
             loop {
             if cancel_flag.load(Ordering::Relaxed) {
                 break;

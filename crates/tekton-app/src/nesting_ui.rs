@@ -1203,21 +1203,15 @@ impl NestingUiState {
             part.rotation_90_override = ov.and_then(|o| o.rotation_override);
             if let Some(thk) = ov.and_then(|o| o.thickness_override) {
                 part.thickness = thk;
-                let mat_str = loaded
-                    .dxf_program
-                    .material
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Płyta");
-                part.material_group = format!("{}mm · {}", format_num(thk), mat_str);
             }
+            let eff_mat = effective_step_material(loaded);
+            part.material_group = self.group_key_for_part(part.thickness, eff_mat).0;
             out.push(part);
 
             // Powiązane listwy ochronne (100 mm) dodane w kącie rozwartym przy skosach tej formatki
             for (s_i, strip) in loaded.slant_strips.iter().enumerate() {
                 let strip_pid = 900_000 + (idx as u64) * 32 + (s_i as u64);
-                let strip_part = NestInputPart::from_slant_strip(
+                let mut strip_part = NestInputPart::from_slant_strip(
                     strip_pid,
                     loaded,
                     strip,
@@ -1225,6 +1219,8 @@ impl NestingUiState {
                     qty,
                     ov.and_then(|o| o.thickness_override),
                 );
+                strip_part.material_group =
+                    self.group_key_for_part(strip_part.thickness, eff_mat).0;
                 out.push(strip_part);
             }
         }
@@ -1235,6 +1231,14 @@ impl NestingUiState {
             if entry.enabled && entry.part.quantity > 0 {
                 let mut part = entry.part.clone();
                 part.rotation_90_override = entry.rotation_override;
+                let dxf_mat = part
+                    .material_group
+                    .split_once('·')
+                    .map(|(_, r)| r.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Brak")
+                    .to_string();
+                part.material_group = self.group_key_for_part(part.thickness, &dxf_mat).0;
                 sync_scene_grain_arrow(&mut part.scene, part.grain, &arrow_opts);
                 out.push(part);
             }
@@ -2043,11 +2047,10 @@ impl NestingUiState {
                 }
             }
             m.separator();
-            m.header_label("GRUPOWANIE");
+            m.header_label("GRUPOWANIE NESTINGU");
             for (gm, lbl) in [
                 (NestGroupMode::Thickness, "Grubość"),
-                (NestGroupMode::ThicknessMaterial, "Grub.+Mat."),
-                (NestGroupMode::Dimensions, "Wymiar"),
+                (NestGroupMode::ThicknessMaterial, "Grubość + Mat."),
                 (NestGroupMode::None, "Brak"),
             ] {
                 let ico = if self.group_mode == gm {
@@ -2442,58 +2445,30 @@ impl NestingUiState {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     match self.left_tab {
                         NestLeftTab::Parts => {
-                            ui.label(
-                                RichText::new("Grupuj:")
-                                    .size(FS_SM)
-                                    .color(TX_2),
-                            );
                             let mut g_idx: usize = match self.group_mode {
-                                NestGroupMode::Thickness => 0,
+                                NestGroupMode::Thickness | NestGroupMode::Dimensions => 0,
                                 NestGroupMode::ThicknessMaterial => 1,
-                                NestGroupMode::Dimensions => 2,
-                                NestGroupMode::None => 3,
+                                NestGroupMode::None => 2,
                             };
                             if segmented(
                                 ui,
                                 "nest_group_mode_seg",
                                 &[
                                     (None, "Grubość"),
-                                    (None, "Grub.+Mat."),
-                                    (None, "Wymiar"),
+                                    (None, "Grubość + Mat."),
                                     (None, "Brak"),
                                 ],
                                 &mut g_idx,
                                 20.0,
-                                None,
+                                Some(ui.available_width()),
                             ) {
                                 self.group_mode = match g_idx {
                                     0 => NestGroupMode::Thickness,
                                     1 => NestGroupMode::ThicknessMaterial,
-                                    2 => NestGroupMode::Dimensions,
                                     _ => NestGroupMode::None,
                                 };
                                 self.collapsed_mat_groups.clear();
                             }
-
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let filter_lbl = match self.parts_filter_mode {
-                                    1 => "Włączone",
-                                    2 => "Niezmieszcz.",
-                                    3 => "Z lustrem",
-                                    _ => "Filtr",
-                                };
-                                if btn(
-                                    ui,
-                                    BtnSpec::ghost("nest_filter_cyc", filter_lbl)
-                                        .height(19.0)
-                                        .active(self.parts_filter_mode != 0)
-                                        .hint("Kliknij, aby przełączyć filtr widocznych formatek"),
-                                )
-                                .clicked()
-                                {
-                                    self.parts_filter_mode = (self.parts_filter_mode + 1) % 4;
-                                }
-                            });
                         }
                         NestLeftTab::Sheets => {
                             let unp_total: usize = self
@@ -2806,6 +2781,7 @@ impl NestingUiState {
         let mut req_delete_id: Option<u64> = None;
         let mut req_replace_file_id: Option<u64> = None;
         let mut req_set_thickness: Option<(u64, f64)> = None;
+        let mut req_set_material: Option<(u64, Option<String>)> = None;
         let mut req_sticker_preview_id: Option<u64> = None;
 
         if !ctx.wants_keyboard_input() {
@@ -2890,14 +2866,11 @@ impl NestingUiState {
             }
             let l = loaded.dxf_program.length;
             let w = loaded.dxf_program.width;
-            let group_key = match self.group_mode {
-                NestGroupMode::Thickness => format!("{} mm", format_num(thk)),
-                NestGroupMode::ThicknessMaterial => {
-                    let mat = effective_step_material(loaded);
-                    format!("{}mm · {mat}", format_num(thk))
-                }
-                NestGroupMode::Dimensions => format!("{}×{}", format_num(l), format_num(w)),
-                NestGroupMode::None => String::new(),
+            let mat = effective_step_material(loaded);
+            let group_key = if self.group_mode == NestGroupMode::None {
+                String::new()
+            } else {
+                self.group_key_for_part(thk, mat).0
             };
             items.push(SortItem {
                 is_step: true,
@@ -2928,15 +2901,17 @@ impl NestingUiState {
                 _ => {}
             }
             let thk = entry.part.thickness;
-            let group_key = match self.group_mode {
-                NestGroupMode::Thickness => format!("{} mm", format_num(thk)),
-                NestGroupMode::ThicknessMaterial => entry.part.material_group.clone(),
-                NestGroupMode::Dimensions => format!(
-                    "{}×{}",
-                    format_num(entry.part.length),
-                    format_num(entry.part.width)
-                ),
-                NestGroupMode::None => String::new(),
+            let dxf_mat = entry
+                .part
+                .material_group
+                .split_once('·')
+                .map(|(_, r)| r.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Brak");
+            let group_key = if self.group_mode == NestGroupMode::None {
+                String::new()
+            } else {
+                self.group_key_for_part(thk, dxf_mat).0
             };
             items.push(SortItem {
                 is_step: false,
@@ -3370,6 +3345,43 @@ impl NestingUiState {
                     .unwrap_or(18.0)
             };
             let thk_right = format!("{} mm", format_num(cur_thk));
+            let cur_mat = if is_dxf {
+                self.dxf_entries
+                    .iter()
+                    .find(|x| x.id == pid)
+                    .and_then(|e| {
+                        e.part
+                            .material_group
+                            .split_once('·')
+                            .map(|(_, r)| r.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| "Brak".to_string())
+            } else {
+                step_panels
+                    .get((pid - STEP_PART_ID_BASE) as usize)
+                    .map(|sp| effective_step_material(sp).to_string())
+                    .unwrap_or_else(|| "Brak".to_string())
+            };
+            let mut used_materials: Vec<String> = Vec::new();
+            for sp in step_panels.iter() {
+                let m = effective_step_material(sp);
+                if !m.eq_ignore_ascii_case("Brak") && !used_materials.iter().any(|x| x == m) {
+                    used_materials.push(m.to_string());
+                }
+            }
+            for de in &self.dxf_entries {
+                if let Some((_, r)) = de.part.material_group.split_once('·') {
+                    let m = r.trim();
+                    if !m.is_empty()
+                        && !m.eq_ignore_ascii_case("Brak")
+                        && !used_materials.iter().any(|x| x == m)
+                    {
+                        used_materials.push(m.to_string());
+                    }
+                }
+            }
+            used_materials.sort_by_key(|a| a.to_lowercase());
             let has_clip = self.settings_clipboard.is_some();
 
             ui_kit::show_context_menu_with_width(&ctx, "nest_left_part_ppm", &mut open_pos, 272.0, |m| {
@@ -3457,6 +3469,46 @@ impl NestingUiState {
                     },
                 );
 
+                m.submenu_item(
+                    "mat_sub",
+                    Some(Icon::Sheet),
+                    "Zmień materiał",
+                    &cur_mat,
+                    "Przenosi formatkę do innego materiału z projektu (lub Brak)",
+                    220.0,
+                    |sub| {
+                        sub.header_label("MATERIAŁ FORMATKI");
+                        let is_brak = cur_mat.eq_ignore_ascii_case("Brak");
+                        if sub.item_with_hint(
+                            if is_brak { Some(Icon::Check) } else { None },
+                            "Brak",
+                            "",
+                            true,
+                            "Czyści przypisany materiał (domyślna wartość: Brak)",
+                        ) {
+                            req_set_material = Some((pid, None));
+                        }
+                        if !used_materials.is_empty() {
+                            sub.separator();
+                            for mat in &used_materials {
+                                let is_cur = mat == &cur_mat;
+                                let ht = format!(
+                                    "Ustaw materiał '{mat}' (zapisze się również w .tek-part)"
+                                );
+                                if sub.item_with_hint(
+                                    if is_cur { Some(Icon::Check) } else { None },
+                                    mat,
+                                    "",
+                                    true,
+                                    &ht,
+                                ) {
+                                    req_set_material = Some((pid, Some(mat.clone())));
+                                }
+                            }
+                        }
+                    },
+                );
+
                 m.separator();
                 if m.item_with_hint(
                     Some(Icon::Eye),
@@ -3527,6 +3579,24 @@ impl NestingUiState {
                 ov.status_reset = true;
             }
             let msg = format!("Zmieniono grubość formatki na {} mm", format_num(new_thk));
+            ui_kit::push_toast(&ctx, ToastKind::Info, msg.clone());
+            status_out = Some(msg);
+        }
+        if let Some((pid, new_mat_opt)) = req_set_material {
+            let mat_label = new_mat_opt.as_deref().unwrap_or("Brak").to_string();
+            if pid >= DXF_PART_ID_BASE {
+                if let Some(e) = self.dxf_entries.iter_mut().find(|x| x.id == pid) {
+                    e.part.material_group =
+                        format!("{}mm · {}", format_num(e.part.thickness), mat_label);
+                    e.status_reset = true;
+                }
+            } else if let Some(sp) = step_panels.get_mut((pid - STEP_PART_ID_BASE) as usize) {
+                sp.dxf_program.material = new_mat_opt.clone();
+                sp.program.material = new_mat_opt;
+                let ov = self.step_overrides.entry(sp.file_stem.clone()).or_default();
+                ov.status_reset = true;
+            }
+            let msg = format!("Zmieniono materiał formatki na: {mat_label}");
             ui_kit::push_toast(&ctx, ToastKind::Info, msg.clone());
             status_out = Some(msg);
         }
@@ -3996,8 +4066,9 @@ impl NestingUiState {
             let mut do_export_one = false;
             let mut do_unfreeze = false;
             let mut do_save_rem = false;
+            let mut do_delete_empty = false;
 
-            let (has_frozen, has_unsaved_rem) = self
+            let (has_frozen, has_unsaved_rem, can_delete_empty) = self
                 .result
                 .as_ref()
                 .and_then(|r| r.sheets.get(s_idx))
@@ -4005,9 +4076,10 @@ impl NestingUiState {
                     (
                         s.placed.iter().any(|p| p.frozen),
                         s.remnants.iter().any(|rem| !rem.hidden && !rem.saved_to_stock),
+                        !self.is_running && s.utilization_pct < 0.05 && s.placed.is_empty(),
                     )
                 })
-                .unwrap_or((false, false));
+                .unwrap_or((false, false, false));
 
             show_context_menu(&ctx, "nest_left_sheet_ppm", &mut open_pos, |m| {
                 if m.item(Some(Icon::Refresh), "Przelicz tę płytę", "", !self.is_running) {
@@ -4025,9 +4097,73 @@ impl NestingUiState {
                         do_save_rem = true;
                     }
                 }
+                m.separator();
+                if m.danger_item(Some(Icon::Trash), "Usuń pustą płytę", "", can_delete_empty) {
+                    do_delete_empty = true;
+                }
             });
 
-            if do_repack {
+            if do_delete_empty {
+                let is_really_empty = self
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.sheets.get(s_idx))
+                    .is_some_and(|s| s.placed.is_empty());
+                if !is_really_empty {
+                    let msg = format!(
+                        "Nie można usunąć płyty {} — nadal znajdują się na niej formatki",
+                        s_idx + 1
+                    );
+                    ui_kit::push_toast(&ctx, ToastKind::Warning, msg.clone());
+                    status_out = Some(msg);
+                } else {
+                    let pre_snap = self.snapshot_for_undo();
+                    let mut freed_stock_id: Option<u64> = None;
+                    if let Some(ref mut res) = self.result {
+                        if s_idx < res.sheets.len() && res.sheets[s_idx].placed.is_empty() {
+                            let removed = res.sheets.remove(s_idx);
+                            freed_stock_id = removed.stock_sheet_id;
+                            for (i, sh) in res.sheets.iter_mut().enumerate() {
+                                sh.sheet_index = i;
+                            }
+                            let tot_sheet_area: f64 = res
+                                .sheets
+                                .iter()
+                                .map(|s| s.sheet_length * s.sheet_width)
+                                .sum();
+                            let tot_used_area: f64 = res
+                                .sheets
+                                .iter()
+                                .map(|s| s.used_area_mm2)
+                                .sum();
+                            res.total_utilization_pct = if tot_sheet_area > 1.0 {
+                                (tot_used_area / tot_sheet_area) * 100.0
+                            } else {
+                                0.0
+                            };
+                            res.total_waste_m2 =
+                                ((tot_sheet_area - tot_used_area).max(0.0)) / 1_000_000.0;
+                            if res.sheets.is_empty() {
+                                self.active_sheet_idx = 0;
+                            } else if self.active_sheet_idx >= res.sheets.len() {
+                                self.active_sheet_idx = res.sheets.len() - 1;
+                            }
+                        }
+                    }
+                    if let Some(sid) = freed_stock_id {
+                        if let Some(st) = self.stock_sheets.iter_mut().find(|x| x.id == sid) {
+                            st.used = false;
+                            self.persist_stock_sheets();
+                        }
+                    }
+                    self.cix.invalidate_all();
+                    self.pending_undo_records
+                        .push((format!("usunięcie pustej płyty {}", s_idx + 1), pre_snap));
+                    let msg = format!("Usunięto pustą płytę {}", s_idx + 1);
+                    ui_kit::push_toast(&ctx, ToastKind::Info, msg.clone());
+                    status_out = Some(msg);
+                }
+            } else if do_repack {
                 self.active_sheet_idx = s_idx;
                 self.show_unplaced_tab = false;
                 match self.start_single_sheet_repack(&ctx, cfg, Some(s_idx)) {
@@ -4517,11 +4653,33 @@ impl NestingUiState {
     /// - na dole: pasek 56 px z kontrolką Płyta, polami num_field, split-buttonami Eksport i Uruchom
     ///   oraz wkomponowanym w górną krawędź paska przyciskiem wysuwania szuflady zaawansowanej,
     /// - nad paskiem: animowana (180 ms ease-out) szuflada zaawansowana bez przycisków zamknij/reset w rogu.
+    /// Wspólny klucz i etykieta grupy dla lewego panelu, popovera `PŁYTA` oraz silnika Nestingu.
+    fn group_key_for_part(&self, thk: f64, mat: &str) -> (String, String) {
+        let clean_mat = {
+            let m = mat.trim();
+            if m.is_empty() { "Brak" } else { m }
+        };
+        match self.group_mode {
+            NestGroupMode::Thickness | NestGroupMode::Dimensions => (
+                format!("{} mm", format_num(thk)),
+                "Wszystkie materiały".to_string(),
+            ),
+            NestGroupMode::ThicknessMaterial => (
+                format!("{}mm · {clean_mat}", format_num(thk)),
+                clean_mat.to_string(),
+            ),
+            NestGroupMode::None => (
+                "Wszystkie formatki".to_string(),
+                "Wszystkie formatki".to_string(),
+            ),
+        }
+    }
+
     fn collect_active_project_groups_stats(
         &self,
         step_panels: &[LoadedStepPanel],
     ) -> Vec<ActiveMaterialGroupInfo> {
-        let mut map: HashMap<String, (f64, String, usize, f64)> = HashMap::new();
+        let mut map: HashMap<String, (f64, String, String, usize, f64)> = HashMap::new();
         for sp in step_panels {
             if sp.nest_skip {
                 continue;
@@ -4537,40 +4695,52 @@ impl NestingUiState {
                 .unwrap_or(sp.dxf_program.thickness)
                 .max(1.0);
             let mat = effective_step_material(sp);
-            let key = format!("{}mm · {mat}", format_num(thk));
+            let (key, disp) = self.group_key_for_part(thk, mat);
+            let thk_str = if self.group_mode == NestGroupMode::None {
+                "ALL".to_string()
+            } else {
+                format_num(thk)
+            };
             let area_one = (sp.dxf_program.length * sp.dxf_program.width) * 1e-6;
             let entry = map
                 .entry(key)
-                .or_insert_with(|| (thk, mat.to_string(), 0, 0.0));
-            entry.2 += qty;
-            entry.3 += area_one * (qty as f64);
+                .or_insert_with(|| (thk, disp, thk_str, 0, 0.0));
+            entry.3 += qty;
+            entry.4 += area_one * (qty as f64);
         }
         for de in &self.dxf_entries {
             if !de.enabled || de.part.quantity == 0 {
                 continue;
             }
-            let key = de.part.material_group.clone();
-            let disp = key
+            let dxf_mat = de
+                .part
+                .material_group
                 .split_once('·')
-                .map(|(_, r)| r.trim().to_string())
+                .map(|(_, r)| r.trim())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| key.clone());
+                .unwrap_or("Brak");
+            let (key, disp) = self.group_key_for_part(de.part.thickness, dxf_mat);
+            let thk_str = if self.group_mode == NestGroupMode::None {
+                "ALL".to_string()
+            } else {
+                format_num(de.part.thickness)
+            };
             let area_one = de.part.area_mm2 * 1e-6;
             let entry = map
                 .entry(key)
-                .or_insert_with(|| (de.part.thickness, disp, 0, 0.0));
-            entry.2 += de.part.quantity;
-            entry.3 += area_one * (de.part.quantity as f64);
+                .or_insert_with(|| (de.part.thickness, disp, thk_str, 0, 0.0));
+            entry.3 += de.part.quantity;
+            entry.4 += area_one * (de.part.quantity as f64);
         }
         let mut out: Vec<(f64, ActiveMaterialGroupInfo)> = map
             .into_iter()
-            .map(|(key, (thk, disp, qty, area_m2))| {
+            .map(|(key, (thk, disp, thk_str, qty, area_m2))| {
                 (
                     thk,
                     ActiveMaterialGroupInfo {
                         key,
                         display_name: disp,
-                        thickness_str: format_num(thk),
+                        thickness_str: thk_str,
                         qty,
                         area_m2,
                     },
@@ -4601,6 +4771,16 @@ impl NestingUiState {
 
     fn apply_sheet_drop_to_group(&mut self, target_key: &str, payload: &SheetDndPayload) {
         self.use_global_default_sheet = false;
+        if payload.kind == StockSheetKind::Remnant {
+            if let Some(sid) = payload.stock_id {
+                // 1 resztka = maks. 1 grupa: przy przeniesieniu do innej grupy usuwamy ją z poprzedniej
+                for (k, r) in self.material_rules.iter_mut() {
+                    if k != target_key {
+                        r.assigned_remnant_ids.retain(|&id| id != sid);
+                    }
+                }
+            }
+        }
         let rule = self.material_rules.entry(target_key.to_string()).or_default();
         match payload.kind {
             StockSheetKind::Full => {
@@ -5456,7 +5636,7 @@ impl NestingUiState {
         if sheet_pop_open {
             ui_kit::set_hint(
                 ctx,
-                "Przeciągnij płytę lub resztkę na grupę · Przytrzymaj CTRL przy przeciąganiu pełnej płyty, aby przypisać ją do wszystkich aktywnych grup",
+                "Przeciągnij płytę/resztkę na grupę (lub między grupami) · CTRL+klik na badge w grupie: usuń · CTRL+przeciągnij pełną płytę: wszystkie grupy",
             );
         }
         show_popover(
@@ -5801,7 +5981,11 @@ impl NestingUiState {
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
 
-                                                // Kapsułka pełnej płyty (błękitny 2px lewy akcent + pełna nazwa płyty)
+                                                let ctrl_del_mode = ctrl_held
+                                                    && !egui::DragAndDrop::has_any_payload(ctx);
+                                                let del_red = Color32::from_rgb(230, 72, 72);
+
+                                                // Kapsułka pełnej płyty (normalnie przeciąganie; z CTRL czerwone usuwanie kliknięciem)
                                                 if !is_rem_only {
                                                     let eff_l = rule
                                                         .and_then(|r| r.sheet_length)
@@ -5823,78 +6007,104 @@ impl NestingUiState {
                                                         width: eff_w,
                                                         name: f_name.clone(),
                                                     };
-                                                    ui.dnd_drag_source(
-                                                        egui::Id::new(("grp_full_chip", &grp.key)),
-                                                        chip_payload,
-                                                        |ui| {
-                                                            let fr = Frame::NONE
-                                                                .fill(Color32::from_rgb(
-                                                                    22, 24, 28,
-                                                                ))
-                                                                .stroke(Stroke::new(
-                                                                    1.0_f32,
-                                                                    Color32::from_rgb(53, 58, 66),
-                                                                ))
-                                                                .inner_margin(Margin {
-                                                                    left: 7,
-                                                                    right: 4,
-                                                                    top: 2,
-                                                                    bottom: 2,
-                                                                })
-                                                                .show(ui, |ui| {
-                                                                    ui.horizontal(|ui| {
-                                                                        ui.spacing_mut()
-                                                                            .item_spacing
-                                                                            .x = 4.0;
-                                                                        ui.label(
-                                                                            RichText::new(format!(
-                                                                                "{}×{}",
-                                                                                format_num(eff_l),
-                                                                                format_num(eff_w)
-                                                                            ))
-                                                                            .monospace()
-                                                                            .size(10.5)
-                                                                            .color(TX),
-                                                                        );
-                                                                        ui.label(
-                                                                            RichText::new(f_name)
-                                                                                .size(10.0)
-                                                                                .color(ACC_2),
-                                                                        );
-                                                                        if ui
-                                                                            .add(
-                                                                                egui::Button::new(
-                                                                                    RichText::new(
-                                                                                        "×",
-                                                                                    )
-                                                                                    .size(11.0)
-                                                                                    .color(TX_3),
-                                                                                )
-                                                                                .frame(false),
-                                                                            )
-                                                                            .clicked()
-                                                                        {
-                                                                            remove_full_act = Some(
-                                                                                grp.key.clone(),
-                                                                            );
-                                                                        }
-                                                                    });
-                                                                })
-                                                                .response
-                                                                .rect;
-                                                            ui.painter().rect_filled(
-                                                                Rect::from_min_size(
-                                                                    fr.min,
-                                                                    Vec2::new(2.0, fr.height()),
-                                                                ),
-                                                                0.0,
+                                                    let draw_full_badge = |ui: &mut egui::Ui| -> Rect {
+                                                        let (bg_c, bd_c, bar_c) = if ctrl_del_mode {
+                                                            (
+                                                                Color32::from_rgb(56, 20, 22),
+                                                                del_red,
+                                                                del_red,
+                                                            )
+                                                        } else {
+                                                            (
+                                                                Color32::from_rgb(22, 24, 28),
+                                                                Color32::from_rgb(53, 58, 66),
                                                                 ACC,
+                                                            )
+                                                        };
+                                                        let fr = Frame::NONE
+                                                            .fill(bg_c)
+                                                            .stroke(Stroke::new(1.0_f32, bd_c))
+                                                            .inner_margin(Margin {
+                                                                left: 7,
+                                                                right: 6,
+                                                                top: 2,
+                                                                bottom: 2,
+                                                            })
+                                                            .show(ui, |ui| {
+                                                                ui.horizontal(|ui| {
+                                                                    ui.spacing_mut()
+                                                                        .item_spacing
+                                                                        .x = 4.0;
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "{}×{}",
+                                                                            format_num(eff_l),
+                                                                            format_num(eff_w)
+                                                                        ))
+                                                                        .monospace()
+                                                                        .size(10.5)
+                                                                        .color(if ctrl_del_mode {
+                                                                            Color32::from_rgb(255, 195, 195)
+                                                                        } else {
+                                                                            TX
+                                                                        }),
+                                                                    );
+                                                                    ui.label(
+                                                                        RichText::new(&f_name)
+                                                                            .size(10.0)
+                                                                            .color(if ctrl_del_mode {
+                                                                                del_red
+                                                                            } else {
+                                                                                ACC_2
+                                                                            }),
+                                                                    );
+                                                                });
+                                                            })
+                                                            .response
+                                                            .rect;
+                                                        ui.painter().rect_filled(
+                                                            Rect::from_min_size(
+                                                                fr.min,
+                                                                Vec2::new(2.0, fr.height()),
+                                                            ),
+                                                            0.0,
+                                                            bar_c,
+                                                        );
+                                                        fr
+                                                    };
+                                                    if ctrl_del_mode {
+                                                        let fr = draw_full_badge(ui);
+                                                        let del_r = ui
+                                                            .interact(
+                                                                fr,
+                                                                egui::Id::new((
+                                                                    "grp_full_del",
+                                                                    &grp.key,
+                                                                )),
+                                                                Sense::click(),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
                                                             );
-                                                        },
-                                                    );
+                                                        if del_r.clicked() {
+                                                            remove_full_act =
+                                                                Some(grp.key.clone());
+                                                        }
+                                                    } else {
+                                                        ui.dnd_drag_source(
+                                                            egui::Id::new((
+                                                                "grp_full_chip",
+                                                                &grp.key,
+                                                            )),
+                                                            chip_payload,
+                                                            |ui| {
+                                                                draw_full_badge(ui);
+                                                            },
+                                                        );
+                                                    }
                                                 }
 
-                                                // Kapsułki przypisanych resztek (bursztynowy 2px lewy akcent)
+                                                // Kapsułki przypisanych resztek (przeciąganie między grupami; CTRL+klik usuwa i zwraca na dolną listę)
                                                 for sid in &rem_ids {
                                                     if let Some(st) = self
                                                         .stock_sheets
@@ -5908,27 +6118,36 @@ impl NestingUiState {
                                                             width: st.width,
                                                             name: st.name.clone(),
                                                         };
-                                                        ui.dnd_drag_source(
-                                                            egui::Id::new((
-                                                                "grp_rem_chip",
-                                                                &grp.key,
-                                                                st.id,
-                                                            )),
-                                                            rem_payload,
-                                                            |ui| {
+                                                        let draw_rem_badge =
+                                                            |ui: &mut egui::Ui| -> Rect {
+                                                                let (bg_c, bd_c, bar_c) =
+                                                                    if ctrl_del_mode {
+                                                                        (
+                                                                            Color32::from_rgb(
+                                                                                56, 20, 22,
+                                                                            ),
+                                                                            del_red,
+                                                                            del_red,
+                                                                        )
+                                                                    } else {
+                                                                        (
+                                                                            Color32::from_rgb(
+                                                                                22, 24, 28,
+                                                                            ),
+                                                                            Color32::from_rgb(
+                                                                                53, 58, 66,
+                                                                            ),
+                                                                            WARN,
+                                                                        )
+                                                                    };
                                                                 let fr = Frame::NONE
-                                                                    .fill(Color32::from_rgb(
-                                                                        22, 24, 28,
-                                                                    ))
+                                                                    .fill(bg_c)
                                                                     .stroke(Stroke::new(
-                                                                        1.0_f32,
-                                                                        Color32::from_rgb(
-                                                                            53, 58, 66,
-                                                                        ),
+                                                                        1.0_f32, bd_c,
                                                                     ))
                                                                     .inner_margin(Margin {
                                                                         left: 7,
-                                                                        right: 4,
+                                                                        right: 6,
                                                                         top: 2,
                                                                         bottom: 2,
                                                                     })
@@ -5941,7 +6160,11 @@ impl NestingUiState {
                                                                                 RichText::new("R")
                                                                                     .size(9.5)
                                                                                     .strong()
-                                                                                    .color(WARN),
+                                                                                    .color(if ctrl_del_mode {
+                                                                                        del_red
+                                                                                    } else {
+                                                                                        WARN
+                                                                                    }),
                                                                             );
                                                                             ui.label(
                                                                                 RichText::new(
@@ -5957,24 +6180,12 @@ impl NestingUiState {
                                                                                 )
                                                                                 .monospace()
                                                                                 .size(10.5)
-                                                                                .color(TX),
+                                                                                .color(if ctrl_del_mode {
+                                                                                    Color32::from_rgb(255, 195, 195)
+                                                                                } else {
+                                                                                    TX
+                                                                                }),
                                                                             );
-                                                                            if ui
-                                                                                .add(
-                                                                                    egui::Button::new(
-                                                                                        RichText::new("×")
-                                                                                            .size(11.0)
-                                                                                            .color(TX_3),
-                                                                                    )
-                                                                                    .frame(false),
-                                                                                )
-                                                                                .clicked()
-                                                                            {
-                                                                                remove_rem_act = Some((
-                                                                                    grp.key.clone(),
-                                                                                    st.id,
-                                                                                ));
-                                                                            }
                                                                         });
                                                                     })
                                                                     .response
@@ -5982,13 +6193,48 @@ impl NestingUiState {
                                                                 ui.painter().rect_filled(
                                                                     Rect::from_min_size(
                                                                         fr.min,
-                                                                        Vec2::new(2.0, fr.height()),
+                                                                        Vec2::new(
+                                                                            2.0,
+                                                                            fr.height(),
+                                                                        ),
                                                                     ),
                                                                     0.0,
-                                                                    WARN,
+                                                                    bar_c,
                                                                 );
-                                                            },
-                                                        );
+                                                                fr
+                                                            };
+                                                        if ctrl_del_mode {
+                                                            let fr = draw_rem_badge(ui);
+                                                            let del_r = ui
+                                                                .interact(
+                                                                    fr,
+                                                                    egui::Id::new((
+                                                                        "grp_rem_del",
+                                                                        &grp.key,
+                                                                        st.id,
+                                                                    )),
+                                                                    Sense::click(),
+                                                                )
+                                                                .on_hover_cursor(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                );
+                                                            if del_r.clicked() {
+                                                                remove_rem_act =
+                                                                    Some((grp.key.clone(), st.id));
+                                                            }
+                                                        } else {
+                                                            ui.dnd_drag_source(
+                                                                egui::Id::new((
+                                                                    "grp_rem_chip",
+                                                                    &grp.key,
+                                                                    st.id,
+                                                                )),
+                                                                rem_payload,
+                                                                |ui| {
+                                                                    draw_rem_badge(ui);
+                                                                },
+                                                            );
+                                                        }
                                                     }
                                                 }
 

@@ -2314,7 +2314,11 @@ mod tests {
 
         // 3) Prawdziwy katalog Kuchnia_Zlew jeśli istnieje na dysku (44 STEP + 3 CSV = 19 / 10 / 15)
         let dir = Path::new(r"f:\User\vnsfdg2\Documents\Solid_Dock\STEP\Kuchnia_Zlew");
-        if dir.is_dir() {
+        if dir.is_dir()
+            && dir.join("szafka_700_rozkroj.csv").is_file()
+            && dir.join("Szafka_780_zlew_rozkroj.csv").is_file()
+            && dir.join("szafka_580_rozkroj.csv").is_file()
+        {
             let f5 = CsvTableDocument::load_from_file(&dir.join("szafka_700_rozkroj.csv")).unwrap();
             let f6 = CsvTableDocument::load_from_file(&dir.join("Szafka_780_zlew_rozkroj.csv")).unwrap();
             let f7 = CsvTableDocument::load_from_file(&dir.join("szafka_580_rozkroj.csv")).unwrap();
