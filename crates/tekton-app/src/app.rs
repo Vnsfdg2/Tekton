@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use crate::cix_ui::NestSubView;
-use crate::order_viewer::{CsvViewerAction, CsvViewerModal};
+use crate::order_viewer::{CsvViewerAction, CsvViewerModal, OrderRowSeed};
 use crate::layers::{self, LayerDock, LayerState};
 use crate::pairing_modal::{
     PairingCsvEntry, PairingModalAction, PairingModalState, draw_pairing_modal,
@@ -1698,16 +1698,126 @@ impl NanxingStudioApp {
         })
     }
 
+    fn build_order_row_seeds(&self) -> Vec<OrderRowSeed> {
+        let drawer_dk = self.cfg.sticker_drawer_order_dk;
+        self.panels
+            .iter()
+            .map(|loaded| {
+                let matched = self.match_panel_in_loaded_csvs(loaded);
+                let csv_m = matched.as_ref().map(|(_, m)| m);
+                let matched_doc_row: Option<(&tekton_core::csv_edges::CsvTableDocument, usize)> =
+                    matched.as_ref().and_then(|(gi_opt, m)| {
+                        let doc = match gi_opt {
+                            Some(gi) => self.loaded_csv_groups.get(*gi).map(|g| &g.doc),
+                            None => self.csv_viewer.document(),
+                        }?;
+                        Some((doc, m.row_idx))
+                    });
+                let csv_cell = |names: &[&str]| -> Option<String> {
+                    let (doc, ri) = matched_doc_row?;
+                    let row = doc.rows.get(ri)?;
+                    let ci = doc.headers.iter().position(|h| {
+                        let low = h.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+                        names.iter().any(|&n| low == n)
+                    })?;
+                    let v = row.get(ci)?.trim();
+                    (!v.is_empty()).then(|| v.to_string())
+                };
+                let code = loaded
+                    .csv_enrichment
+                    .code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(tekton_core::step_csv_pairing::extract_part_code)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| tekton_core::step_csv_pairing::extract_part_code(&loaded.file_stem));
+                let qty = self
+                    .nesting
+                    .step_overrides
+                    .get(&loaded.file_stem)
+                    .map(|o| o.quantity)
+                    .or(loaded.csv_enrichment.qty)
+                    .or_else(|| csv_m.and_then(|m| m.csv_qty))
+                    .unwrap_or(1)
+                    .max(1);
+                let material = loaded
+                    .program
+                    .material
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        csv_m
+                            .map(|m| m.csv_material.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_default();
+                let client = csv_cell(&["klient", "client", "projekt", "odbiorca"]).unwrap_or_default();
+                let order_no = csv_cell(&["nr_zlecenia", "zlecenie", "zamowienie", "order"]).unwrap_or_default();
+                let description = loaded
+                    .csv_enrichment
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| csv_cell(&["opis", "nazwa_elementu", "element", "nazwa"]))
+                    .unwrap_or_else(|| loaded.program.name.clone());
+                let cabinet = loaded
+                    .csv_enrichment
+                    .cabinet_no
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let room = loaded
+                    .csv_enrichment
+                    .room
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let edge_code = panel_edge_code_display(loaded, drawer_dk);
+                OrderRowSeed {
+                    file_stem: loaded.file_stem.clone(),
+                    code,
+                    length: loaded.program.length,
+                    width: loaded.program.width,
+                    thickness: loaded.program.thickness,
+                    qty,
+                    edge_code,
+                    material,
+                    grain: loaded.program.grain,
+                    route: loaded.effective_route(),
+                    client,
+                    order_no,
+                    description,
+                    cabinet,
+                    room,
+                }
+            })
+            .collect()
+    }
+
     fn open_csv_table_for_selected(&mut self) {
+        if !self.panels.is_empty() {
+            let seeds = self.build_order_row_seeds();
+            let focus_stem = self
+                .panels
+                .get(self.selected_idx)
+                .map(|p| p.file_stem.clone());
+            self.csv_viewer
+                .hydrate_from_app_panels(&seeds, focus_stem.as_deref());
+            return;
+        }
         if self.csv_viewer.document().is_none() && self.loaded_csv_groups.is_empty() {
             if let Some(path) = self.nesting.loaded_csv_path.clone() {
                 if let Err(err) = self.csv_viewer.load_file_silent(&path) {
                     self.set_status(format!("Błąd otwarcia CSV: {err}"));
                     return;
                 }
-            } else if !self.panels.is_empty() {
-                self.csv_viewer.open_edge_banding_tab();
-                return;
             } else {
                 self.open_csv_edges_dialog();
                 if self.csv_viewer.document().is_none() && self.loaded_csv_groups.is_empty() {
@@ -1715,20 +1825,7 @@ impl NanxingStudioApp {
                 }
             }
         }
-        let matched = self
-            .panels
-            .get(self.selected_idx)
-            .and_then(|loaded| self.match_panel_in_loaded_csvs(loaded));
-        if let Some((Some(gi), m)) = matched {
-            if let Some(grp) = self.loaded_csv_groups.get(gi) {
-                self.csv_viewer
-                    .replace_document(grp.doc.clone(), Some(grp.path.clone()));
-            }
-            self.csv_viewer.open_and_focus_row(Some(m.row_idx));
-        } else {
-            let row_idx = matched.map(|(_, m)| m.row_idx);
-            self.csv_viewer.open_and_focus_row(row_idx);
-        }
+        self.csv_viewer.open_and_focus_row(None);
     }
 
     fn sync_step_to_loaded_csv(&mut self) -> Option<usize> {
@@ -2456,99 +2553,172 @@ impl NanxingStudioApp {
         if handled_global || ctx.wants_keyboard_input() {
             return;
         }
+        // Zbieramy skróty wewnątrz `ctx.input(...)`, a akcje wykonujemy PO zwolnieniu blokady `egui::Context`
+        // — inaczej `ui_kit::push_toast` / `ctx.data_mut` w środku `ctx.input` powoduje deadlock (Ctrl+S, Ctrl+Z, Ctrl+Y)!
+        enum KbAct {
+            None,
+            Esc,
+            Shortcuts,
+            Undo,
+            Redo,
+            ToggleLeft,
+            FocusSearch,
+            OpenProject,
+            OpenStepFolder,
+            OpenCsv,
+            SaveProject,
+            SaveProjectAs,
+            OpenSettings,
+            RedetectAll,
+            ToggleNestingStage,
+            ViewCad,
+            ViewDxf,
+            ResetCam,
+            ToggleGrid,
+            SelNext,
+            SelPrev,
+        }
+        let mut kb = KbAct::None;
         ctx.input(|i| {
             if i.key_pressed(Key::Escape) {
-                if self.mode_switcher.is_open() {
-                    self.mode_switcher.cancel();
-                    return;
-                }
-                self.active_modal = None;
-                return;
-            }
-            if i.key_pressed(Key::F1) {
-                self.active_modal = Some(ActiveModal::Shortcuts);
-                return;
-            }
-            if i.modifiers.ctrl {
+                kb = KbAct::Esc;
+            } else if i.key_pressed(Key::F1) {
+                kb = KbAct::Shortcuts;
+            } else if i.modifiers.ctrl {
                 if i.key_pressed(Key::Z) {
-                    if i.modifiers.shift {
-                        self.perform_redo(ctx);
-                    } else {
-                        self.perform_undo(ctx);
-                    }
+                    kb = if i.modifiers.shift { KbAct::Redo } else { KbAct::Undo };
                 } else if i.key_pressed(Key::Y) {
-                    self.perform_redo(ctx);
+                    kb = KbAct::Redo;
                 } else if i.key_pressed(Key::B) {
-                    self.left_panel_open = !self.left_panel_open;
+                    kb = KbAct::ToggleLeft;
                 } else if i.key_pressed(Key::F) {
-                    self.left_panel_open = true;
-                    self.focus_search_next = true;
+                    kb = KbAct::FocusSearch;
                 } else if i.key_pressed(Key::O) {
-                    if i.modifiers.shift {
-                        self.open_project_dialog(ctx);
-                    } else {
-                        self.open_step_folder_dialog();
-                    }
+                    kb = if i.modifiers.shift { KbAct::OpenProject } else { KbAct::OpenStepFolder };
                 } else if i.key_pressed(Key::L) {
-                    self.open_csv_edges_dialog();
+                    kb = KbAct::OpenCsv;
                 } else if i.key_pressed(Key::S) {
-                    if i.modifiers.shift {
-                        self.save_project_as_dialog(ctx);
-                    } else {
-                        self.save_project_interactive(ctx);
-                    }
+                    kb = if i.modifiers.shift { KbAct::SaveProjectAs } else { KbAct::SaveProject };
                 } else if i.key_pressed(Key::Comma) {
-                    self.settings_dlg
-                        .open_with(&self.cfg, SettingsCategory::Paths);
+                    kb = KbAct::OpenSettings;
                 }
             } else if !i.modifiers.alt {
                 if i.key_pressed(Key::F5) {
-                    self.redetect_all();
-                    self.set_status("Przeliczono geometrię B-Rep dla wszystkich formatek");
+                    kb = KbAct::RedetectAll;
                 } else if i.key_pressed(Key::F8) {
-                    if self.stage == AppStage::NestingCix {
-                        self.set_stage(AppStage::DrillScx);
-                        self.set_status("Etap 2: Wiertarka SCX");
-                    } else {
-                        self.set_stage(AppStage::NestingCix);
-                        self.set_status("Etap 3: Nesting & CIX — ustaw płytę na dole i uruchom rozkrój");
-                    }
+                    kb = KbAct::ToggleNestingStage;
                 } else if i.key_pressed(Key::Num1) {
-                    self.nesting.mode_active = false;
-                    self.viewport.view_mode = ViewMode::Cad;
-                    if self.bottom_tab == BottomTab::DxfLayers {
-                        self.bottom_tab = BottomTab::Operations;
-                    }
+                    kb = KbAct::ViewCad;
                 } else if i.key_pressed(Key::Num2) {
-                    self.nesting.mode_active = false;
-                    self.viewport.view_mode = ViewMode::Dxf2D;
-                    if self.drill_left_tab == DrillLeftTab::Code {
-                        self.drill_left_tab = DrillLeftTab::Inspector;
-                    }
-                    if self.bottom_tab == BottomTab::Operations {
-                        self.bottom_tab = BottomTab::DxfLayers;
-                    }
+                    kb = KbAct::ViewDxf;
                 } else if i.key_pressed(Key::F) {
-                    if self.nesting.mode_active {
-                        self.nesting.reset_camera();
-                    } else {
-                        self.viewport.reset_camera();
-                    }
+                    kb = KbAct::ResetCam;
                 } else if i.key_pressed(Key::G) && self.viewport.view_mode != ViewMode::Dxf2D {
-                    self.viewport.show_grid = !self.viewport.show_grid;
+                    kb = KbAct::ToggleGrid;
                 } else if i.key_pressed(Key::ArrowDown) && !self.panels.is_empty() {
-                    self.selected_idx = (self.selected_idx + 1).min(self.panels.len() - 1);
-                    self.active_scx_pass = 0;
-                    self.selection = None;
-                    self.viewport.reset_camera();
+                    kb = KbAct::SelNext;
                 } else if i.key_pressed(Key::ArrowUp) && self.selected_idx > 0 {
-                    self.selected_idx -= 1;
-                    self.active_scx_pass = 0;
-                    self.selection = None;
-                    self.viewport.reset_camera();
+                    kb = KbAct::SelPrev;
                 }
             }
         });
+        match kb {
+            KbAct::None => {}
+            KbAct::Esc => {
+                if self.mode_switcher.is_open() {
+                    self.mode_switcher.cancel();
+                } else {
+                    self.active_modal = None;
+                }
+            }
+            KbAct::Shortcuts => {
+                self.active_modal = Some(ActiveModal::Shortcuts);
+            }
+            KbAct::Undo => {
+                self.perform_undo(ctx);
+            }
+            KbAct::Redo => {
+                self.perform_redo(ctx);
+            }
+            KbAct::ToggleLeft => {
+                self.left_panel_open = !self.left_panel_open;
+            }
+            KbAct::FocusSearch => {
+                self.left_panel_open = true;
+                self.focus_search_next = true;
+            }
+            KbAct::OpenProject => {
+                self.open_project_dialog(ctx);
+            }
+            KbAct::OpenStepFolder => {
+                self.open_step_folder_dialog();
+            }
+            KbAct::OpenCsv => {
+                self.open_csv_edges_dialog();
+            }
+            KbAct::SaveProject => {
+                self.save_project_interactive(ctx);
+            }
+            KbAct::SaveProjectAs => {
+                self.save_project_as_dialog(ctx);
+            }
+            KbAct::OpenSettings => {
+                self.settings_dlg
+                    .open_with(&self.cfg, SettingsCategory::Paths);
+            }
+            KbAct::RedetectAll => {
+                self.redetect_all();
+                self.set_status("Przeliczono geometrię B-Rep dla wszystkich formatek");
+            }
+            KbAct::ToggleNestingStage => {
+                if self.stage == AppStage::NestingCix {
+                    self.set_stage(AppStage::DrillScx);
+                    self.set_status("Etap 2: Wiertarka SCX");
+                } else {
+                    self.set_stage(AppStage::NestingCix);
+                    self.set_status("Etap 3: Nesting & CIX — ustaw płytę na dole i uruchom rozkrój");
+                }
+            }
+            KbAct::ViewCad => {
+                self.nesting.mode_active = false;
+                self.viewport.view_mode = ViewMode::Cad;
+                if self.bottom_tab == BottomTab::DxfLayers {
+                    self.bottom_tab = BottomTab::Operations;
+                }
+            }
+            KbAct::ViewDxf => {
+                self.nesting.mode_active = false;
+                self.viewport.view_mode = ViewMode::Dxf2D;
+                if self.drill_left_tab == DrillLeftTab::Code {
+                    self.drill_left_tab = DrillLeftTab::Inspector;
+                }
+                if self.bottom_tab == BottomTab::Operations {
+                    self.bottom_tab = BottomTab::DxfLayers;
+                }
+            }
+            KbAct::ResetCam => {
+                if self.nesting.mode_active {
+                    self.nesting.reset_camera();
+                } else {
+                    self.viewport.reset_camera();
+                }
+            }
+            KbAct::ToggleGrid => {
+                self.viewport.show_grid = !self.viewport.show_grid;
+            }
+            KbAct::SelNext => {
+                self.selected_idx = (self.selected_idx + 1).min(self.panels.len() - 1);
+                self.active_scx_pass = 0;
+                self.selection = None;
+                self.viewport.reset_camera();
+            }
+            KbAct::SelPrev => {
+                self.selected_idx -= 1;
+                self.active_scx_pass = 0;
+                self.selection = None;
+                self.viewport.reset_camera();
+            }
+        }
     }
 }
 
@@ -3923,6 +4093,10 @@ impl NanxingStudioApp {
             self.open_csv_table_for_selected();
         }
         if do_open_edge_summary {
+            if !self.panels.is_empty() {
+                let seeds = self.build_order_row_seeds();
+                self.csv_viewer.hydrate_from_app_panels(&seeds, None);
+            }
             self.csv_viewer.open_edge_banding_tab();
         }
         if do_copy_edge_summary {

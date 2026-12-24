@@ -37,6 +37,26 @@ pub struct OrderRowSync {
     pub edge_code: String,
 }
 
+/// Pełny rekord źródłowy przekazywany z aplikacji (wszystkie formatki STEP + dopasowane dane CSV).
+#[derive(Debug, Clone)]
+pub struct OrderRowSeed {
+    pub file_stem: String,
+    pub code: String,
+    pub length: f64,
+    pub width: f64,
+    pub thickness: f64,
+    pub qty: usize,
+    pub edge_code: String,
+    pub material: String,
+    pub grain: GrainDirection,
+    pub route: MachiningRoute,
+    pub client: String,
+    pub order_no: String,
+    pub description: String,
+    pub cabinet: String,
+    pub room: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum CsvViewerAction {
     None,
@@ -423,6 +443,57 @@ impl CsvViewerModal {
     pub fn open_edge_banding_tab(&mut self) {
         self.active_tab = CsvModalTab::EdgeBanding;
         self.status_msg = None;
+        self.open = true;
+    }
+
+    /// Zasila tabelę **bezpośrednio wszystkimi formatkami z aplikacji** (również tymi bez CSV)
+    /// — dzięki temu `Kod`, `Wymiar`, `Szt.`, `Obrzeże`, `Materiał`, `Słój`, `Trasa`, `Klient`,
+    /// `Zlecenie`, `Opis` oraz `Obrzeża (mb)` są zawsze w 100% zgodne z resztą Tektona.
+    pub fn hydrate_from_app_panels(&mut self, seeds: &[OrderRowSeed], focus_file_stem: Option<&str>) {
+        self.rows.clear();
+        let mut focus_id = None;
+        for s in seeds {
+            let id = self.next_id;
+            self.next_id += 1;
+            if focus_file_stem.is_some_and(|fs| fs.eq_ignore_ascii_case(&s.file_stem)) {
+                focus_id = Some(id);
+            }
+            self.rows.push(OrderPartRow {
+                id,
+                code: s.code.clone(),
+                length: s.length,
+                width: s.width,
+                thickness: s.thickness,
+                qty: s.qty.max(1),
+                edge_code: s.edge_code.clone(),
+                material: s.material.clone(),
+                grain: s.grain,
+                route: s.route,
+                client: s.client.clone(),
+                order_no: s.order_no.clone(),
+                description: s.description.clone(),
+                cabinet: s.cabinet.clone(),
+                room: s.room.clone(),
+                file_stem: s.file_stem.clone(),
+            });
+        }
+        self.undo_stack.clear();
+        self.dirty = false;
+        self.editing_cell = None;
+        self.edge_ppm = None;
+        self.needs_autofit = true;
+        self.selected_ids.clear();
+        if let Some(fid) = focus_id {
+            self.selected_ids.insert(fid);
+            self.anchor_id = Some(fid);
+            self.active_cell = Some((fid, ColKey::Mat));
+        } else {
+            self.anchor_id = None;
+            self.active_cell = None;
+        }
+        self.last_sel_signature = u64::MAX;
+        self.status_msg = None;
+        self.active_tab = CsvModalTab::Table;
         self.open = true;
     }
 
@@ -920,9 +991,9 @@ impl CsvViewerModal {
                                         if filter_chip(
                                             ui,
                                             if self.sort_by_thickness_desc {
-                                                "Gr. ↓"
+                                                "Gr. malej."
                                             } else {
-                                                "Gr. ↑"
+                                                "Gr. rosn."
                                             },
                                             true,
                                             false,
@@ -961,7 +1032,8 @@ impl CsvViewerModal {
                                             }
                                             if ui_kit::btn(
                                                 ui,
-                                                BtnSpec::new("ov_fill_dn", "↓ Wypełnij")
+                                                BtnSpec::new("ov_fill_dn", "Wypełnij")
+                                                    .icon(Icon::ChevronDown)
                                                     .height(26.0)
                                                     .hint("Wypełnij wartość aktywnej komórki w zaznaczonych wierszach (Ctrl+D)"),
                                             )
@@ -972,7 +1044,7 @@ impl CsvViewerModal {
                                             if tinted_btn(
                                                 ui,
                                                 "ov_autofit",
-                                                "↔ Auto-szer.",
+                                                "Auto-szer.",
                                                 Color32::from_rgb(20, 168, 212),
                                             ) {
                                                 req_autofit = true;
@@ -987,16 +1059,20 @@ impl CsvViewerModal {
                             let table_w = (dlg_w - insp_w - 1.0).max(480.0);
 
                             ui.horizontal(|ui| {
-                                // ── LEWO: Tabela formatek ──
-                                ui.allocate_ui(vec2(table_w, split_h), |ui| {
-                                    self.draw_order_table(
-                                        ctx,
-                                        ui,
-                                        table_w,
-                                        split_h,
-                                        &vis_indices,
-                                    );
-                                });
+                                // ── LEWO: Tabela formatek (jawny układ pionowy!) ──
+                                ui.allocate_ui_with_layout(
+                                    vec2(table_w, split_h),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        self.draw_order_table(
+                                            ctx,
+                                            ui,
+                                            table_w,
+                                            split_h,
+                                            &vis_indices,
+                                        );
+                                    },
+                                );
 
                                 // Pionowy separator
                                 let (vd, _) =
@@ -1004,9 +1080,12 @@ impl CsvViewerModal {
                                 ui.painter()
                                     .rect_filled(vd, 0.0_f32, Color32::from_rgb(43, 49, 60));
 
-                                // ── PRAWO: Edycja zaznaczonych ──
-                                ui.allocate_ui(vec2(insp_w, split_h), |ui| {
-                                    Frame::NONE
+                                // ── PRAWO: Edycja zaznaczonych (jawny układ pionowy!) ──
+                                ui.allocate_ui_with_layout(
+                                    vec2(insp_w, split_h),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        Frame::NONE
                                         .fill(Color32::from_rgb(21, 25, 32))
                                         .show(ui, |ui| {
                                             ui.set_width(insp_w);
@@ -1238,7 +1317,8 @@ impl CsvViewerModal {
                                     );
                                     if ui_kit::btn(
                                         ui,
-                                        BtnSpec::new("ov_undo", "↶ Cofnij")
+                                        BtnSpec::new("ov_undo", "Cofnij")
+                                            .icon(Icon::RotateCcw)
                                             .height(26.0)
                                             .enabled(!self.undo_stack.is_empty()),
                                     )
@@ -1525,8 +1605,11 @@ impl CsvViewerModal {
 
         ScrollArea::both()
             .id_salt("ov_table_scroll")
+            .max_width(table_w)
+            .max_height(table_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.vertical(|ui| {
                 ui.set_min_width(total_w.max(table_w));
                 ui.set_min_height(table_h);
 
@@ -1963,6 +2046,7 @@ impl CsvViewerModal {
                     }
                     self.insp_dirty_key = self.insp_dirty_key.wrapping_add(1);
                 }
+                });
             });
     }
 
@@ -2440,28 +2524,62 @@ impl CsvViewerModal {
 
 // ── Pomocniki parsowania i rysowania ──
 
+fn norm_col_header(s: &str) -> String {
+    let mut base = s.trim().trim_start_matches('\u{feff}').to_lowercase();
+    for (open, close) in [('[', ']'), ('(', ')')] {
+        while let Some(b_start) = base.find(open) {
+            if let Some(rel_end) = base[b_start..].find(close) {
+                base = format!(
+                    "{} {}",
+                    base[..b_start].trim(),
+                    base[b_start + rel_end + 1..].trim()
+                );
+            } else {
+                break;
+            }
+        }
+    }
+    base.replace('ł', "l")
+        .replace('ó', "o")
+        .replace('ś', "s")
+        .replace('ć', "c")
+        .replace('ń', "n")
+        .replace('ź', "z")
+        .replace('ż', "z")
+        .replace('ą', "a")
+        .replace('ę', "e")
+        .replace([' ', '-', '.'], "_")
+        .trim_matches('_')
+        .to_string()
+}
+
 fn parse_rows_from_doc(doc: &CsvTableDocument, next_id: &mut u64) -> Vec<OrderPartRow> {
+    let norm_headers: Vec<String> = doc.headers.iter().map(|h| norm_col_header(h)).collect();
     let find_col = |names: &[&str]| -> Option<usize> {
-        doc.headers.iter().position(|h| {
-            let norm = h.trim().to_ascii_lowercase().replace([' ', '-'], "_");
-            names.iter().any(|&n| norm == n)
-        })
+        norm_headers
+            .iter()
+            .position(|h| names.iter().any(|&n| h == n))
+            .or_else(|| {
+                norm_headers
+                    .iter()
+                    .position(|h| names.iter().any(|&n| h.starts_with(n)))
+            })
     };
 
-    let c_code = find_col(&["nr_szafki", "kod", "code", "id", "symbol"]);
-    let c_len = find_col(&["dlugosc", "długość", "lpx", "length", "dl"]);
-    let c_wid = find_col(&["szerokosc", "szerokość", "lpy", "width", "szer"]);
-    let c_thk = find_col(&["grubosc", "grubość", "lpz", "thickness", "gr"]);
-    let c_qty = find_col(&["ilosc", "ilość", "szt", "qty", "quantity"]);
-    let c_edge = find_col(&["zakladka", "zakładka", "obrzeze", "obrzeże", "edge"]);
-    let c_mat = find_col(&["faktyczny_material", "material", "materiał", "plyta", "płyta"]);
-    let c_grain = find_col(&["sloj", "słój", "grain", "uslojenie"]);
+    let c_code = find_col(&["nr_szafki", "kod", "code", "symbol", "id"]);
+    let c_len = find_col(&["dlugosc", "lpx", "length", "dl"]);
+    let c_wid = find_col(&["szerokosc", "lpy", "width", "szer"]);
+    let c_thk = find_col(&["grubosc", "lpz", "thickness", "gr"]);
+    let c_qty = find_col(&["ilosc", "szt", "qty", "quantity"]);
+    let c_edge = find_col(&["zakladka", "obrzeze", "kod_obrzeza", "oklejanie", "edge"]);
+    let c_mat = find_col(&["faktyczny_material", "material", "plyta", "dekor", "decor"]);
+    let c_grain = find_col(&["sloj", "grain", "uslojenie"]);
     let c_route = find_col(&["wiercenia", "trasa", "trasa_cnc", "route"]);
-    let c_desc = find_col(&["opis", "nazwa", "description", "element"]);
-    let c_cab = find_col(&["szafka", "cabinet"]);
-    let c_room = find_col(&["pomieszczenie", "room"]);
+    let c_desc = find_col(&["opis", "nazwa_elementu", "element", "nazwa", "description"]);
+    let c_cab = find_col(&["szafka", "nr_szafki", "cabinet"]);
+    let c_room = find_col(&["pomieszczenie", "pokoj", "room"]);
     let c_cli = find_col(&["klient", "client", "projekt", "odbiorca"]);
-    let c_ord = find_col(&["nr_zlecenia", "zlecenie", "zamowienie", "zamówienie", "order"]);
+    let c_ord = find_col(&["nr_zlecenia", "zlecenie", "zamowienie", "order"]);
     let c_file = find_col(&["nazwa_pliku", "plik", "file", "filename"]);
 
     let cell = |row: &[String], col: Option<usize>| -> String {
@@ -2480,10 +2598,13 @@ fn parse_rows_from_doc(doc: &CsvTableDocument, next_id: &mut u64) -> Vec<OrderPa
             .unwrap_or(1);
         let file_stem = cell(row, c_file);
         let raw_code = cell(row, c_code);
+        let raw_desc = cell(row, c_desc);
         let code = if !raw_code.is_empty() {
             extract_part_code(&raw_code)
         } else if !file_stem.is_empty() {
             extract_part_code(&file_stem)
+        } else if !raw_desc.is_empty() {
+            extract_part_code(&raw_desc)
         } else {
             format!("P{:02}", out.len() + 1)
         };
@@ -2516,7 +2637,7 @@ fn parse_rows_from_doc(doc: &CsvTableDocument, next_id: &mut u64) -> Vec<OrderPa
             route,
             client: cell(row, c_cli),
             order_no: cell(row, c_ord),
-            description: cell(row, c_desc),
+            description: raw_desc,
             cabinet: cell(row, c_cab),
             room: cell(row, c_room),
             file_stem,
