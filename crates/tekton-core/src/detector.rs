@@ -1168,6 +1168,11 @@ fn detect_through_cutouts(
 /// a jednocześnie nie narusza sąsiednich formatek w nestingu.
 pub const STEP_EDGE_EXTENSION_MM: f64 = 7.0;
 
+/// Przedłużenie ślepej kieszeni / podfrezowania wychodzącego na krawędź przelotowego otworu wewnętrznego
+/// (np. gniazdo pod zaczep zlewu na ściance otworu w blacie): prostuje stronę od otworu i wysuwa
+/// ją o dodatkowe `10.0 mm` w głąb pustego otworu.
+pub const INNER_HOLE_EDGE_EXTENSION_MM: f64 = 10.0;
+
 fn is_axis_aligned_rect_points(pts: &[Point2]) -> bool {
     if pts.len() != 4 {
         return false;
@@ -1521,6 +1526,182 @@ pub fn extend_milling_ops_at_part_edges(
         } = *op
         {
             extend_pocket_contour_at_part_edges(contour, &part_edges, ext_mm);
+        }
+    }
+
+    // 3. Ślepe kieszenie / podfrezowania dochodzące do krawędzi przelotowego otworu wewnętrznego:
+    //    wyprostuj stronę od otworu do najdalej wysuniętego punktu kieszeni i przedłuż o `INNER_HOLE_EDGE_EXTENSION_MM` (10 mm) w głąb otworu.
+    extend_blind_pockets_into_through_holes(pockets, INNER_HOLE_EDGE_EXTENSION_MM);
+}
+
+/// Buduje listę krawędzi przelotowego otworu z normalnymi skierowanymi **do wnętrza pustego otworu**.
+fn build_hole_inward_edges(hole: &[Point2]) -> Vec<((f64, f64), (f64, f64), (f64, f64), (f64, f64), f64)> {
+    let n = hole.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let area = polygon_signed_area_p2(hole);
+    // Dla pętli CCW (area > 0) wnętrze jest po lewej stronie krawędzi: (-dy, dx).
+    // Dla pętli CW (area < 0) wnętrze jest po prawej stronie krawędzi: (dy, -dx).
+    let in_sign = if area >= 0.0 { 1.0_f64 } else { -1.0_f64 };
+    let mut edges = Vec::with_capacity(n);
+    for i in 0..n {
+        if hole[i].bulge.abs() > 1e-4 {
+            continue;
+        }
+        let p0 = &hole[i];
+        let p1 = &hole[(i + 1) % n];
+        let dx = p1.x - p0.x;
+        let dy = p1.y - p0.y;
+        let len = dx.hypot(dy);
+        if len < 1.0 {
+            continue;
+        }
+        let eu = (dx / len, dy / len);
+        let n_in = (in_sign * (-dy / len), in_sign * (dx / len));
+        edges.push(((p0.x, p0.y), (p1.x, p1.y), eu, n_in, len));
+    }
+    edges
+}
+
+fn extend_blind_pockets_into_through_holes(pockets: &mut [Operation], ext_mm: f64) {
+    if ext_mm <= 1e-4 || pockets.len() < 2 {
+        return;
+    }
+    // Najpierw zapamiętaj wszystkie nieokrągłe przelotowe otwory (krawędzie z normalną do wnętrza otworu)
+    let hole_edge_sets: Vec<Vec<((f64, f64), (f64, f64), (f64, f64), (f64, f64), f64)>> = pockets
+        .iter()
+        .filter_map(|op| match op {
+            Operation::MillPocket {
+                is_through: true,
+                circle: None,
+                contour,
+                ..
+            } if contour.len() >= 3 => {
+                let edges = build_hole_inward_edges(contour);
+                (!edges.is_empty()).then_some(edges)
+            }
+            _ => None,
+        })
+        .collect();
+    if hole_edge_sets.is_empty() {
+        return;
+    }
+
+    let tol = 1.5_f64;
+    for op in pockets.iter_mut() {
+        let Operation::MillPocket {
+            is_through: false,
+            circle: None,
+            ref mut contour,
+            ..
+        } = *op
+        else {
+            continue;
+        };
+        let n = contour.len();
+        if n < 3 {
+            continue;
+        }
+
+        'hole_search: for hole_edges in &hole_edge_sets {
+            for &((p0x, p0y), _, (eux, euy), (nx, ny), elen) in hole_edges {
+                let mut min_t = f64::INFINITY;
+                let mut max_t = f64::NEG_INFINITY;
+                let mut min_d = f64::INFINITY;
+                let mut max_d = f64::NEG_INFINITY;
+                for pt in contour.iter() {
+                    let rx = pt.x - p0x;
+                    let ry = pt.y - p0y;
+                    let t = rx * eux + ry * euy;
+                    let d = rx * nx + ry * ny; // d > 0 = w głąb pustego otworu, d < 0 = w materiale
+                    min_t = min_t.min(t);
+                    max_t = max_t.max(t);
+                    min_d = min_d.min(d);
+                    max_d = max_d.max(d);
+                }
+                // Kieszeń musi zachodzić na zakres krawędzi otworu, siedzieć w materiale (min_d < -0.5)
+                // i sięgać co najmniej do krawędzi otworu lub w głąb niego (max_d >= -tol).
+                if max_t < -tol || min_t > elen + tol {
+                    continue;
+                }
+                if min_d >= -0.5 || max_d < -tol {
+                    continue;
+                }
+                // Odrzuć kieszenie obejmujące cały otwór z obu stron (np. szeroki wręg otaczający cały zlew)
+                if max_d > elen * 0.65 {
+                    continue;
+                }
+
+                // Wyprostuj stronę od otworu do najdalej wysuniętego punktu kieszeni (`max_d.max(0.0)`)
+                // i przedłuż o dodatkowe `ext_mm` (10 mm) w kierunku wnętrza otworu,
+                // zachowując w 100% tylną ściankę oraz oba jej łuki narożne (`bulge`).
+                let target_d = max_d.max(0.0) + ext_mm;
+                let back_tol = 0.5_f64;
+                let d_of = |pt: &Point2| -> f64 { (pt.x - p0x) * nx + (pt.y - p0y) * ny };
+                let keep_seg: Vec<bool> = (0..n)
+                    .map(|i| {
+                        let j = (i + 1) % n;
+                        d_of(&contour[i]) <= min_d + back_tol || d_of(&contour[j]) <= min_d + back_tol
+                    })
+                    .collect();
+
+                // Znajdź pojedynczy ciągły łańcuch odcinków do zachowania (tylna ścianka + przyległe łuki/boki)
+                if keep_seg.iter().all(|&k| k) || keep_seg.iter().all(|&k| !k) {
+                    continue;
+                }
+                let start_seg = (0..n).find(|&i| keep_seg[i] && !keep_seg[(i + n - 1) % n]);
+                let Some(start_seg) = start_seg else {
+                    continue;
+                };
+
+                let mut new_contour: Vec<Point2> = Vec::with_capacity(n + 2);
+                let mut cur = start_seg;
+                while keep_seg[cur] {
+                    new_contour.push(contour[cur].clone());
+                    cur = (cur + 1) % n;
+                    if cur == start_seg {
+                        break;
+                    }
+                }
+                // `cur` to wierzchołek końcowy łańcucha tylnego (wyjście w stronę otworu),
+                // `start_seg` to wierzchołek początkowy łańcucha tylnego (powrót z otworu).
+                let exit_pt = contour[cur].clone();
+                let entry_pt = contour[start_seg].clone();
+                let d_exit = d_of(&exit_pt);
+                let d_entry = d_of(&entry_pt);
+
+                let mut exit_clean = exit_pt;
+                exit_clean.bulge = 0.0;
+                new_contour.push(exit_clean.clone());
+
+                let ext_exit = Point2 {
+                    x: round_mm(exit_clean.x + nx * (target_d - d_exit)),
+                    y: round_mm(exit_clean.y + ny * (target_d - d_exit)),
+                    radius2: None,
+                    bulge: 0.0,
+                    banded: false,
+                };
+                if (ext_exit.x - exit_clean.x).hypot(ext_exit.y - exit_clean.y) > 0.1 {
+                    new_contour.push(ext_exit);
+                }
+
+                let ext_entry = Point2 {
+                    x: round_mm(entry_pt.x + nx * (target_d - d_entry)),
+                    y: round_mm(entry_pt.y + ny * (target_d - d_entry)),
+                    radius2: None,
+                    bulge: 0.0,
+                    banded: false,
+                };
+                if (ext_entry.x - entry_pt.x).hypot(ext_entry.y - entry_pt.y) > 0.1 {
+                    new_contour.push(ext_entry);
+                }
+
+                if new_contour.len() >= 3 {
+                    *contour = new_contour;
+                }
+                break 'hole_search;
+            }
         }
     }
 }
@@ -2782,6 +2963,33 @@ mod multi_level_tests {
         assert!(
             has_sink_cutout,
             "Pełny przelotowy otwór pod zlew (~657x430 mm, depth 38 mm) powinien być wykryty mimo małego podfrezowania od spodu"
+        );
+
+        // Małe podfrezowanie na lewej ściance otworu (przed odbiciem x: 690..705, po odbiciu ~2012..2027)
+        // powinno być wyprostowane i przedłużone o 10 mm w głąb pustego otworu (do ~2002 mm, czyli szerokość ~25 mm).
+        let clamp_pocket = loaded
+            .program
+            .operations
+            .iter()
+            .find_map(|op| match op {
+                Operation::MillPocket {
+                    is_through: false,
+                    contour,
+                    ..
+                } => Some(contour),
+                _ => None,
+            })
+            .expect("Podfrezowanie na ściance otworu powinno istnieć");
+        let clamp_pocket_bb = contour_bbox(clamp_pocket);
+        let clamp_w = clamp_pocket_bb.2 - clamp_pocket_bb.0;
+        let arc_count = clamp_pocket.iter().filter(|p| p.bulge.abs() > 0.1).count();
+        assert!(
+            clamp_w >= 24.0 && clamp_w <= 26.0,
+            "Podfrezowanie powinno być przedłużone o 10 mm w głąb otworu (15 + 10 = 25 mm), jest {clamp_w:.2} mm"
+        );
+        assert_eq!(
+            arc_count, 2,
+            "Oba tylne łuki narożne podfrezowania muszą zostać zachowane (bez spłaszczania do trapezu)"
         );
     }
 }
