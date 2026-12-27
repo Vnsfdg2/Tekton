@@ -1195,6 +1195,7 @@ mod tests {
             area_mm2: 10_000.0,
             paired_slant: false,
             inside_frame: false,
+            parent_part: None,
             frozen: false,
         };
 

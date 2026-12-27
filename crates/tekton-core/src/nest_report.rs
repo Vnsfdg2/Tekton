@@ -938,6 +938,7 @@ mod tests {
             area_mm2: bbox_w * bbox_h,
             paired_slant: false,
             inside_frame: false,
+            parent_part: None,
             frozen: false,
         }
     }

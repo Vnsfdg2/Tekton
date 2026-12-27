@@ -125,17 +125,31 @@ impl NestRotationMode {
     }
 
     /// Krok obrotu dla klawisza `R` w trybie ręcznego przesuwania Nestingu.
-    /// - `RespectGrain` (`0°`): `None` (obrót całkowicie zablokowany, również dla `R`).
+    /// - `RespectGrain` (`0°`): `Some(180.0)` (obrót wyłącznie o `180°`).
     /// - `Step90` (`90°`): `Some(90.0)`.
     /// - `Step5` (`5°`): `Some(5.0)`.
-    /// - `Continuous` (`Dowolny`): `Some(15.0)` (lub `Some(1.0)` z przytrzymanym `Shift`).
+    /// - `Continuous` (`360°`): `Some(15.0)` (lub `Some(1.0)` z przytrzymanym `Shift`).
     pub fn manual_rotate_step_deg(self, shift_down: bool) -> Option<f64> {
         match self {
-            Self::RespectGrain => None,
+            Self::RespectGrain => Some(180.0),
             Self::Step90 => Some(90.0),
             Self::Step5 => Some(5.0),
             Self::Continuous => Some(if shift_down { 1.0 } else { 15.0 }),
         }
+    }
+
+    /// Efektywny krok obrotu klawiszem `R` z twardą ochroną słojów:
+    /// formatka ze słojami (bez jawnego `rotation_90_override = Some(true)`) obraca się zawsze o `180°`.
+    pub fn effective_manual_rotate_step(
+        self,
+        grain: GrainDirection,
+        rotation_90_override: Option<bool>,
+        shift_down: bool,
+    ) -> f64 {
+        if grain != GrainDirection::None && rotation_90_override != Some(true) {
+            return 180.0;
+        }
+        self.manual_rotate_step_deg(shift_down).unwrap_or(180.0)
     }
 }
 
@@ -953,6 +967,9 @@ pub struct NestedPartInstance {
     pub area_mm2: f64,
     pub paired_slant: bool,
     pub inside_frame: bool,
+    /// Klucz rodzica `(part_id, copy_index)`, gdy formatka leży wewnątrz otworu przelotowego innej formatki.
+    #[serde(default)]
+    pub parent_part: Option<(u64, usize)>,
     /// Czy formatka jest zamrożona na płycie (nie jest przestawiana przy kolejnym nestingu).
     pub frozen: bool,
 }
@@ -1902,6 +1919,10 @@ pub struct ManualDragCollider {
     local_contour: Vec<[f64; 2]>,
     shift_x: f64,
     shift_y: f64,
+    kerf_mm: f64,
+    /// Ramy z otworami wewnętrznymi (`outer_world`, `holes_world`), których nie wstawiamy do `jagua-rs`
+    /// jako pełnych wielokątów, aby można było swobodnie wkładać i przesuwać mniejsze formatki w ich otworach.
+    frames_with_holes: Vec<(Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>)>,
 }
 
 impl ManualDragCollider {
@@ -1910,7 +1931,14 @@ impl ManualDragCollider {
         skip_inst_idx: Option<usize>,
         parts_map: &HashMap<u64, NestInputPart>,
         kerf_mm: f64,
-    ) -> Result<(Layout, Importer, NestConfig, f64, f64)> {
+    ) -> Result<(
+        Layout,
+        Importer,
+        NestConfig,
+        f64,
+        f64,
+        Vec<(Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>)>,
+    )> {
         let usable_len = (sheet.sheet_length - 2.0 * sheet.trim_mm.max(0.0)).max(10.0);
         let usable_wid = (sheet.sheet_width - 2.0 * sheet.trim_mm.max(0.0)).max(10.0);
 
@@ -1979,10 +2007,43 @@ impl ManualDragCollider {
         };
 
         // Wstaw wszystkie pozostałe formatki na tej płycie jako twarde przeszkody w `jagua-rs`
+        // (pomiń samą przesuwaną formatkę, jej dzieci zagnieżdżone w jej otworze,
+        // oraz ramy z otworami — te sprawdzamy dokładnie geometrycznie w `collides`,
+        // aby `jagua-rs` nie traktował otworu ramy jako pełnej bryły!).
+        let skip_parent_key = skip_inst_idx
+            .and_then(|pi| sheet.placed.get(pi))
+            .map(|inst| (inst.part_id, inst.copy_index));
+        let mut frames_with_holes: Vec<(Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>)> = Vec::new();
         const OBS_BASE: u64 = 9_200_000_000;
         for (idx, other) in sheet.placed.iter().enumerate() {
             if skip_inst_idx == Some(idx) {
                 continue;
+            }
+            if let Some(pk) = skip_parent_key {
+                if other.parent_part == Some(pk) {
+                    continue;
+                }
+            }
+            if let Some(part) = parts_map.get(&other.part_id) {
+                if !part.inner_holes.is_empty() && other.transformed_contour.len() >= 3 {
+                    let rot_rad = other.rotation_deg.to_radians();
+                    let world_holes: Vec<Vec<[f64; 2]>> = part
+                        .inner_holes
+                        .iter()
+                        .filter(|h| h.len() >= 3)
+                        .map(|h| {
+                            h.iter()
+                                .map(|&hp| {
+                                    transform_pt(hp, other.reflected, rot_rad, other.tx, other.ty)
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    if !world_holes.is_empty() {
+                        frames_with_holes.push((other.transformed_contour.clone(), world_holes));
+                        continue;
+                    }
+                }
             }
             let obs_id = OBS_BASE + idx as u64;
             if let Some(part) = parts_map.get(&other.part_id) {
@@ -2031,7 +2092,7 @@ impl ManualDragCollider {
             }
         }
 
-        Ok((layout, item_importer, dummy_cfg, shift_x, shift_y))
+        Ok((layout, item_importer, dummy_cfg, shift_x, shift_y, frames_with_holes))
     }
 
     pub fn new(
@@ -2043,7 +2104,7 @@ impl ManualDragCollider {
         let Some(drag_inst) = sheet.placed.get(drag_inst_idx) else {
             bail!("Nieprawidłowy indeks przesuwanej formatki");
         };
-        let (layout, item_importer, dummy_cfg, shift_x, shift_y) =
+        let (layout, item_importer, dummy_cfg, shift_x, shift_y, frames_with_holes) =
             Self::build_layout_and_importer(sheet, Some(drag_inst_idx), parts_map, kerf_mm)?;
 
         // Zaimportuj przesuwaną formatkę
@@ -2089,6 +2150,8 @@ impl ManualDragCollider {
             local_contour,
             shift_x,
             shift_y,
+            kerf_mm,
+            frames_with_holes,
         })
     }
 
@@ -2100,7 +2163,7 @@ impl ManualDragCollider {
         parts_map: &HashMap<u64, NestInputPart>,
         kerf_mm: f64,
     ) -> Result<Self> {
-        let (layout, item_importer, dummy_cfg, shift_x, shift_y) =
+        let (layout, item_importer, dummy_cfg, shift_x, shift_y, frames_with_holes) =
             Self::build_layout_and_importer(sheet, None, parts_map, kerf_mm)?;
 
         let ext = build_ext_item_for_part(part.part_id, part, &dummy_cfg);
@@ -2118,6 +2181,8 @@ impl ManualDragCollider {
             local_contour: part.outer_contour.clone(),
             shift_x,
             shift_y,
+            kerf_mm,
+            frames_with_holes,
         })
     }
 
@@ -2156,6 +2221,7 @@ impl ManualDragCollider {
             area_mm2: part.area_mm2,
             paired_slant: false,
             inside_frame: false,
+            parent_part: None,
             frozen: false,
         };
         self.apply_pose_to_instance(&mut inst, tx, ty, rot_deg);
@@ -2203,7 +2269,35 @@ impl ManualDragCollider {
         let int_dt =
             ext_to_int_transformation(&ext_dt, &self.drag_item.shape_orig().pre_transform);
         let cand_poly = self.drag_item.shape_cd().transform_clone(&int_dt.compose());
-        self.layout.cde().detect_poly_collision(&cand_poly, &NoFilter)
+        if self.layout.cde().detect_poly_collision(&cand_poly, &NoFilter) {
+            return true;
+        }
+        if !self.frames_with_holes.is_empty() && !self.local_contour.is_empty() {
+            let rot_rad = rotation_deg.to_radians();
+            let world_poly: Vec<[f64; 2]> = self
+                .local_contour
+                .iter()
+                .map(|&p| transform_pt(p, reflected, rot_rad, tx, ty))
+                .collect();
+            let (wx0, wy0, wx1, wy1) = poly_bbox(&world_poly);
+            let center = polygon_visual_center(&world_poly, wx0, wy0, wx1, wy1);
+            let min_gap = (self.kerf_mm - 0.1).max(0.0);
+            for (frame_outer, frame_holes) in &self.frames_with_holes {
+                let inside_a_hole = frame_holes.iter().any(|hole| {
+                    poly_properly_inside_hole(&world_poly, center, hole)
+                        && polygon_min_dist(&world_poly, hole) >= min_gap
+                });
+                if inside_a_hole {
+                    continue;
+                }
+                let completely_outside = !polys_intersect_or_contain(&world_poly, frame_outer)
+                    && polygon_min_dist(&world_poly, frame_outer) >= min_gap;
+                if !completely_outside {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Wyznacza bezkolizyjny ruch z `(cur_tx, cur_ty)` w kierunku `(target_tx, target_ty)`
@@ -2466,6 +2560,38 @@ fn pack_material_group<F: FnMut(NestResult)>(
             .push(fp.clone());
     }
 
+    // 1b.5 Wypełnianie otworów w ramach (Blok A.3) — MUSI uruchomić się PRZED szybkim trybem prostokątnym (1c),
+    // ponieważ algorytm prostokątny (`Prostokąty` / `Gilotyna X`) nie widzi `inner_holes` i bez tego pochłonąłby
+    // zarówno ramę (z prostokątnym obrysem zewnętrznym), jak i małe formatki pasujące do jej otworu.
+    let mut next_unit_id: u64 = 1_000_000;
+    let mut composite_units: Vec<CompositeUnit> = Vec::new();
+
+    if cfg.fill_frame_holes && part_demands.values().any(|&q| q > 0) {
+        let has_usable_frame = fit_parts.iter().any(|p| {
+            part_demands.get(&p.part_id).copied().unwrap_or(0) > 0 && !p.inner_holes.is_empty()
+        });
+        if has_usable_frame {
+            on_progress(finalize_nest_result_ex(
+                completed_sheets.clone(),
+                unplaced.clone(),
+                start_instant.elapsed().as_secs_f64(),
+                "Wypełnianie otworów w ramach".to_string(),
+                "szukam mniejszych formatek pasujących do wnętrza ram".to_string(),
+                None,
+                false,
+            ));
+            pack_frame_holes_prepass(
+                &fit_parts,
+                &mut part_demands,
+                cfg,
+                &item_importer,
+                &mut rng,
+                &mut next_unit_id,
+                &mut composite_units,
+            );
+        }
+    }
+
     // 1c. Szybki tryb prostokątny (`Prostokąty` / `Gilotyna`): pakuje prostokątne formatki
     // (a w trybie `Prostokąty` z `pair_slanted_parts` także sparowane i niesparowane trójkąty/trapezy)
     // w ułamku sekundy; pozostałe formatki kształtowe zostawia silnikowi `sparrow` poniżej.
@@ -2615,31 +2741,7 @@ fn pack_material_group<F: FnMut(NestResult)>(
         }
     }
 
-    // 2. Zbudowanie jednostek kompozytowych (Blok A: Wypełnianie otworów w ramach + Parowanie skosów)
-    let mut next_unit_id: u64 = 1_000_000;
-    let mut composite_units: Vec<CompositeUnit> = Vec::new();
-
-    if cfg.fill_frame_holes && part_demands.values().any(|&q| q > 0) {
-        on_progress(finalize_nest_result_ex(
-            completed_sheets.clone(),
-            unplaced.clone(),
-            start_instant.elapsed().as_secs_f64(),
-            "Wypełnianie otworów w ramach".to_string(),
-            "szukam mniejszych formatek pasujących do wnętrza ram".to_string(),
-            None,
-            false,
-        ));
-        pack_frame_holes_prepass(
-            &fit_parts,
-            &mut part_demands,
-            cfg,
-            &item_importer,
-            &mut rng,
-            &mut next_unit_id,
-            &mut composite_units,
-        );
-    }
-
+    // 2. Zbudowanie jednostek kompozytowych (Blok A.2: Parowanie skosów — otwory w ramach wykonano już w 1b.5)
     if cfg.pair_slanted_parts && part_demands.values().any(|&q| q > 0) {
         let before_units = composite_units.len();
         on_progress(finalize_nest_result_ex(
@@ -3960,7 +4062,7 @@ fn collect_slanted_edges(pts: &[[f64; 2]]) -> Vec<(f64, f64, f64, f64, f64)> {
     edges.into_iter().map(|(_, e)| e).collect()
 }
 
-pub(crate) fn transform_pt(
+pub fn transform_pt(
     pt: [f64; 2],
     reflected: bool,
     angle_rad: f64,
@@ -4095,21 +4197,24 @@ fn resolve_ext_rotation(part: &NestInputPart, rot_mode: NestRotationMode) -> Ext
             }
         };
     }
-    match rot_mode {
-        NestRotationMode::RespectGrain => match part.grain {
-            GrainDirection::Length => ExtRotation::Discrete {
+    // Twarda ochrona słojów: niezależnie od wybranego kroku obrotu w szufladzie Zaawansowane,
+    // formatka ze słojami zawsze układa się strzałką równolegle do osi X płyty.
+    match part.grain {
+        GrainDirection::Length => {
+            return ExtRotation::Discrete {
                 angles: vec![0.0, 180.0],
-            },
-            GrainDirection::Width => ExtRotation::Discrete {
+            };
+        }
+        GrainDirection::Width => {
+            return ExtRotation::Discrete {
                 angles: vec![90.0, 270.0],
-            },
-            GrainDirection::None => {
-                if part.is_rectangular {
-                    ExtRotation::Stepped { step: 90.0 }
-                } else {
-                    ExtRotation::Stepped { step: 5.0 }
-                }
-            }
+            };
+        }
+        GrainDirection::None => {}
+    }
+    match rot_mode {
+        NestRotationMode::RespectGrain => ExtRotation::Discrete {
+            angles: vec![0.0, 180.0],
         },
         NestRotationMode::Step90 => ExtRotation::Stepped { step: 90.0 },
         NestRotationMode::Step5 => ExtRotation::Stepped { step: 5.0 },
@@ -4306,6 +4411,7 @@ fn extract_sheet_from_snapshot_advancing_counters(
                 area_mm2: part.area_mm2,
                 paired_slant: unit.is_paired_slant,
                 inside_frame: sub.inside_frame,
+                parent_part: None,
                 frozen: false,
             });
         }
@@ -4408,6 +4514,224 @@ pub fn point_in_polygon(pt: [f64; 2], poly: &[[f64; 2]]) -> bool {
         j = i;
     }
     inside
+}
+
+fn orient_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+/// Sprawdza właściwe przecięcie dwóch odcinków (eliminuje sytuację, gdy końce dziecka są w otworze wklęsłym,
+/// ale krawędź przecina ściankę otworu).
+fn segments_properly_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let eps = 1e-6;
+    let o1 = orient_2d(a, b, c);
+    let o2 = orient_2d(a, b, d);
+    let o3 = orient_2d(c, d, a);
+    let o4 = orient_2d(c, d, b);
+    ((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps))
+        && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))
+}
+
+fn point_to_seg_dist_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let l2 = dx * dx + dy * dy;
+    if l2 <= 1e-12 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0);
+    let qx = a[0] + t * dx;
+    let qy = a[1] + t * dy;
+    (p[0] - qx).hypot(p[1] - qy)
+}
+
+fn polygon_min_dist(a: &[[f64; 2]], b: &[[f64; 2]]) -> f64 {
+    let na = a.len();
+    let nb = b.len();
+    if na == 0 || nb == 0 {
+        return f64::INFINITY;
+    }
+    let mut best = f64::INFINITY;
+    for i in 0..na {
+        let p0 = a[i];
+        let p1 = a[(i + 1) % na];
+        for j in 0..nb {
+            let q0 = b[j];
+            let q1 = b[(j + 1) % nb];
+            if segments_properly_intersect(p0, p1, q0, q1) {
+                return 0.0;
+            }
+            best = best
+                .min(point_to_seg_dist_2d(p0, q0, q1))
+                .min(point_to_seg_dist_2d(q0, p0, p1));
+        }
+    }
+    best
+}
+
+fn polys_intersect_or_contain(a: &[[f64; 2]], b: &[[f64; 2]]) -> bool {
+    let na = a.len();
+    let nb = b.len();
+    if na < 3 || nb < 3 {
+        return false;
+    }
+    for i in 0..na {
+        let p0 = a[i];
+        let p1 = a[(i + 1) % na];
+        for j in 0..nb {
+            if segments_properly_intersect(p0, p1, b[j], b[(j + 1) % nb]) {
+                return true;
+            }
+        }
+    }
+    a.iter().any(|&p| point_in_polygon(p, b)) || b.iter().any(|&p| point_in_polygon(p, a))
+}
+
+fn poly_properly_inside_hole(child_poly: &[[f64; 2]], child_center: [f64; 2], hole_poly: &[[f64; 2]]) -> bool {
+    if child_poly.len() < 3 || hole_poly.len() < 3 {
+        return false;
+    }
+    let (hmin_x, hmin_y, hmax_x, hmax_y) = poly_bbox(hole_poly);
+    if child_center[0] < hmin_x || child_center[0] > hmax_x || child_center[1] < hmin_y || child_center[1] > hmax_y {
+        return false;
+    }
+    if !point_in_polygon(child_center, hole_poly) {
+        return false;
+    }
+    for &v in child_poly {
+        if v[0] < hmin_x || v[0] > hmax_x || v[1] < hmin_y || v[1] > hmax_y {
+            return false;
+        }
+        if !point_in_polygon(v, hole_poly) {
+            return false;
+        }
+    }
+    // Dodatkowy test przecięć krawędzi dla otworów wklęsłych (kształt L / U)
+    let cn = child_poly.len();
+    let hn = hole_poly.len();
+    for i in 0..cn {
+        let a = child_poly[i];
+        let b = child_poly[(i + 1) % cn];
+        for j in 0..hn {
+            let c = hole_poly[j];
+            let d = hole_poly[(j + 1) % hn];
+            if segments_properly_intersect(a, b, c, d) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Wykrywa dla każdej formatki na płycie, czy leży wewnątrz otworu przelotowego (`inner_holes`) innej formatki.
+/// W przypadku zagnieżdżonych otworów wybiera rodzica o najmniejszym polu otworu.
+pub fn recompute_sheet_frame_parents(
+    sheet: &mut NestedSheet,
+    parts_map: &HashMap<u64, NestInputPart>,
+) {
+    // Zbuduj przetransformowane otwory wszystkich ramek (kandydatów na rodziców)
+    let mut holes_cache: Vec<((u64, usize), usize, Vec<[f64; 2]>, f64)> = Vec::new();
+    for (p_idx, parent) in sheet.placed.iter().enumerate() {
+        let Some(inp) = parts_map.get(&parent.part_id) else {
+            continue;
+        };
+        if inp.inner_holes.is_empty() {
+            continue;
+        }
+        let rot_rad = parent.rotation_deg.to_radians();
+        let pk = (parent.part_id, parent.copy_index);
+        for hole in &inp.inner_holes {
+            if hole.len() < 3 {
+                continue;
+            }
+            let world_hole: Vec<[f64; 2]> = hole
+                .iter()
+                .map(|&pt| transform_pt(pt, parent.reflected, rot_rad, parent.tx, parent.ty))
+                .collect();
+            let area = polygon_unsigned_area(&world_hole);
+            if area > 1.0 {
+                holes_cache.push((pk, p_idx, world_hole, area));
+            }
+        }
+    }
+
+    for (c_idx, child) in sheet.placed.iter_mut().enumerate() {
+        let mut best: Option<((u64, usize), f64)> = None;
+        for (pk, p_idx, world_hole, area) in &holes_cache {
+            if *p_idx == c_idx {
+                continue;
+            }
+            if poly_properly_inside_hole(&child.transformed_contour, child.label_center, world_hole)
+            {
+                if best.is_none_or(|(_, ba)| *area < ba) {
+                    best = Some((*pk, *area));
+                }
+            }
+        }
+        child.parent_part = best.map(|(pk, _)| pk);
+        child.inside_frame = child.parent_part.is_some();
+    }
+    sheet.frame_nested_instances = sheet.placed.iter().filter(|p| p.inside_frame).count();
+}
+
+/// Przesuwa wszystkie dzieci zagnieżdżone w otworze formatki `parent_key` o wektor `(dx, dy)`.
+pub fn translate_instance_children(
+    sheet: &mut NestedSheet,
+    parent_key: (u64, usize),
+    dx: f64,
+    dy: f64,
+) {
+    if dx.abs() < 1e-9 && dy.abs() < 1e-9 {
+        return;
+    }
+    for inst in sheet.placed.iter_mut() {
+        if inst.parent_part == Some(parent_key) {
+            inst.tx += dx;
+            inst.ty += dy;
+            inst.label_center[0] += dx;
+            inst.label_center[1] += dy;
+            for pt in inst.transformed_contour.iter_mut() {
+                pt[0] += dx;
+                pt[1] += dy;
+            }
+        }
+    }
+}
+
+/// Obraca wszystkie dzieci zagnieżdżone w otworze formatki `parent_key` wokół `old_center` o `delta_deg` (CCW)
+/// i przesuwa o różnicę `new_center - old_center`.
+pub fn rotate_instance_children(
+    sheet: &mut NestedSheet,
+    parent_key: (u64, usize),
+    old_center: [f64; 2],
+    new_center: [f64; 2],
+    delta_deg: f64,
+) {
+    let rad = delta_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let rot_pt = |pt: [f64; 2]| -> [f64; 2] {
+        let vx = pt[0] - old_center[0];
+        let vy = pt[1] - old_center[1];
+        [
+            new_center[0] + vx * c - vy * s,
+            new_center[1] + vx * s + vy * c,
+        ]
+    };
+    for inst in sheet.placed.iter_mut() {
+        if inst.parent_part == Some(parent_key) {
+            let n_txy = rot_pt([inst.tx, inst.ty]);
+            inst.tx = n_txy[0];
+            inst.ty = n_txy[1];
+            inst.rotation_deg = (inst.rotation_deg + delta_deg).rem_euclid(360.0);
+            inst.label_center = rot_pt(inst.label_center);
+            for pt in inst.transformed_contour.iter_mut() {
+                *pt = rot_pt(*pt);
+            }
+            let (min_x, min_y, max_x, max_y) = poly_bbox(&inst.transformed_contour);
+            inst.bbox_w = (max_x - min_x).max(0.0);
+            inst.bbox_h = (max_y - min_y).max(0.0);
+        }
+    }
 }
 
 fn finalize_nest_result(
@@ -5305,6 +5629,7 @@ mod tests {
                     area_mm2: 120_000.0,
                     paired_slant: false,
                     inside_frame: false,
+                    parent_part: None,
                     frozen: true,
                 },
                 NestedPartInstance {
@@ -5327,6 +5652,7 @@ mod tests {
                     area_mm2: 120_000.0,
                     paired_slant: false,
                     inside_frame: false,
+                    parent_part: None,
                     frozen: false,
                 },
             ],
@@ -5389,6 +5715,7 @@ mod tests {
                 area_mm2: 1400.0 * 1100.0,
                 paired_slant: false,
                 inside_frame: false,
+                parent_part: None,
                 frozen: false,
             }],
             used_area_mm2: 1_540_000.0,
@@ -5414,5 +5741,110 @@ mod tests {
         let dxf = export_nested_sheet_dxf(&sheet, &HashMap::new());
         assert!(dxf.contains("\r\nResztka\r\n") || dxf.contains("\nResztka\n"));
         assert!(dxf.contains("\r\n8\r\n") || dxf.contains("\n8\n"));
+    }
+
+    #[test]
+    fn frame_s01_01_nests_small_rect_part_inside_hole_even_in_maxrects_mode() {
+        let p = std::path::Path::new(
+            r"f:\User\vnsfdg2\Documents\Solid_Dock\STEP\Kuchnia_Zlew\Kucnia_EtapDrugi\S01_01_18x1200x1500.step",
+        );
+        if !p.is_file() {
+            return;
+        }
+        let conv = crate::model::ConvertOptions::default();
+        let dxf_opts = crate::dxf_writer::DxfExportOptions::default();
+        let loaded = crate::load_step_panel(p, &conv).unwrap();
+        let frame = NestInputPart::from_step_panel(1, &loaded, &dxf_opts, 1, None);
+        assert_eq!(frame.inner_holes.len(), 1, "Rama powinna mieć 1 wykryty otwór wewnętrzny");
+
+        let small = NestInputPart::from_manual_rect(
+            2,
+            "MalaFormatka".to_string(),
+            &frame.material_group,
+            400.0,
+            300.0,
+            frame.thickness,
+            1,
+            GrainDirection::None,
+            EdgeBanding::default(),
+            &dxf_opts,
+        );
+        let cfg = NestConfig {
+            engine_mode: NestEngineMode::MaxRects,
+            fill_frame_holes: true,
+            min_hole_dim_mm: 120.0,
+            sheet_length: 2800.0,
+            sheet_width: 2070.0,
+            trim_mm: 10.0,
+            kerf_mm: 14.0,
+            time_limit_secs: 2,
+            group_by_material: false,
+            ..NestConfig::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res = run_nesting_with_stock_and_frozen(
+            &[frame, small],
+            &cfg,
+            &[],
+            &[],
+            cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(res.sheets.len(), 1, "Rama i mała formatka powinny zmieścić się na 1 płycie");
+        assert!(
+            res.sheets[0].placed.iter().any(|pi| pi.inside_frame && pi.part_id == 2),
+            "Mała formatka powinna zostać ułożona wewnątrz otworu ramy nawet w trybie Prostokąty"
+        );
+
+        // Sprawdź ManualDragCollider: włożenie formatki z powrotem do otworu ramy powinno być BEZKOLIZYJNE (zielone),
+        // a przejście przez ściankę ramy powinno być KOLIZYJNE (czerwone).
+        let mut parts_map = HashMap::new();
+        let frame_part = NestInputPart::from_step_panel(1, &loaded, &dxf_opts, 1, None);
+        let small_part = NestInputPart::from_manual_rect(
+            2,
+            "MalaFormatka".to_string(),
+            &frame_part.material_group,
+            400.0,
+            300.0,
+            frame_part.thickness,
+            1,
+            GrainDirection::None,
+            EdgeBanding::default(),
+            &dxf_opts,
+        );
+        parts_map.insert(1, frame_part);
+        parts_map.insert(2, small_part);
+        let child_idx = res.sheets[0]
+            .placed
+            .iter()
+            .position(|pi| pi.part_id == 2)
+            .unwrap();
+        let frame_inst = res.sheets[0]
+            .placed
+            .iter()
+            .find(|pi| pi.part_id == 1)
+            .unwrap();
+        let collider =
+            ManualDragCollider::new(&res.sheets[0], child_idx, &parts_map, 14.0).unwrap();
+        let child_inst = &res.sheets[0].placed[child_idx];
+        assert!(
+            !collider.collides(
+                child_inst.tx,
+                child_inst.ty,
+                child_inst.rotation_deg,
+                child_inst.reflected
+            ),
+            "Formatka leżąca z zapasem w otworze ramy NIE może być czerwona (kolizyjna)"
+        );
+        assert!(
+            collider.collides(
+                frame_inst.tx,
+                frame_inst.ty,
+                child_inst.rotation_deg,
+                child_inst.reflected
+            ),
+            "Formatka leżąca na stałej ramce (krawędzi ramy) MUSI być czerwona (kolizyjna)"
+        );
     }
 }

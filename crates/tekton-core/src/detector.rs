@@ -179,11 +179,31 @@ pub fn detect_panel_program_raw(
         opts,
     );
 
-    // 6. Wykrywanie nieokrągłych wycięć przelotowych (np. prostokątne okienka 15×200 z pętli wewnętrznych FACE_BOUND)
+    // 6. Wykrywanie nieokrągłych wycięć przelotowych (również zaczynających się w dnie płytszej kieszeni!)
     let through_cutout_ops =
         detect_through_cutouts(solid, &large_circle_ops, &pocket_ops, opts.mill_lead_ext_mm);
 
-    // 6b. Wykrywanie podcięć w konturze zewnętrznym (<Outline>: wycięcia narożne L, zaokrąglenia naroży R20, wcięcia U)
+    // 6a. Wielowarstwowe kieszenie i rowki: scalanie fragmentów płytszej kieszeni rozdzielonej przez głębsze pogłębienie
+    //     + sortowanie operacji od najpłytszej do najgłębszej (is_through na końcu).
+    let mut all_pockets = Vec::new();
+    all_pockets.extend(large_circle_ops);
+    all_pockets.extend(pocket_ops);
+    all_pockets.extend(through_cutout_ops);
+    merge_and_order_stepped_pockets(&mut all_pockets);
+
+    // 6b. Wspólne przedłużenie rowków i kieszeni (nieprzelotowych i przelotowych) stykających się z obrysem formatki ze STEP
+    //     o `STEP_EDGE_EXTENSION_MM` (7.0 mm = połowa kerfu 14 mm), aby frez wyprowadzał się na prosto bez promienia na krawędzi.
+    //     Trafia jednocześnie do podglądu, DXF oraz CIX (zewnętrzne DXF bez STEP nie są przedłużane).
+    extend_milling_ops_at_part_edges(
+        &mut groove_ops,
+        &mut all_pockets,
+        &solid.outline,
+        solid.length,
+        solid.width,
+        STEP_EDGE_EXTENSION_MM,
+    );
+
+    // 6c. Wykrywanie podcięć w konturze zewnętrznym (<Outline>: wycięcia narożne L, zaokrąglenia naroży R20, wcięcia U)
     let contour_cut_ops = if opts.detect_contour_undercuts {
         detect_contour_undercuts(
             &solid.outline,
@@ -195,10 +215,7 @@ pub fn detect_panel_program_raw(
         Vec::new()
     };
 
-    let mut mill_ops = Vec::new();
-    mill_ops.extend(large_circle_ops);
-    mill_ops.extend(pocket_ops);
-    mill_ops.extend(through_cutout_ops);
+    let mut mill_ops = all_pockets;
     mill_ops.extend(contour_cut_ops);
 
     let mut cabineo_ops = cabineo_ops;
@@ -1059,7 +1076,9 @@ fn detect_through_cutouts(
         if pl.normal.z.abs() <= 0.99 {
             continue;
         }
-        if (pl.origin.z - solid.thickness).abs() < 0.35 && pl.outward_normal.z > 0.95 {
+        if pl.origin.z > 0.35 && pl.outward_normal.z > 0.95 {
+            // Zarówno główna górna ściana (Z ≈ T), jak i dno płytszej kieszeni (0 < Z < T)
+            // mogą zawierać wewnętrzną pętlę przelotowego wycięcia sięgającego do Z ≈ 0.
             for lp in &pl.inner_loops_2d {
                 if !lp.is_full_circle && lp.area_abs >= 12.0 {
                     top_inners.push(lp);
@@ -1078,11 +1097,37 @@ fn detect_through_cutouts(
     let mut matched_bot = vec![false; bot_inners.len()];
 
     for tlp in top_inners {
-        let Some((b_idx, _)) = bot_inners.iter().enumerate().find(|&(idx, blp)| {
+        // Najpierw dokładne dopasowanie pionowe (tolerancja bbox 0.9 mm).
+        // Jeśli brak dokładnego trafienia (np. otwór pod zlew w blacie z małym podfrezowaniem/kieszenią
+        // montażową od spodu przesuwającą bbox o kilka mm), dopuść silne pokrycie bbox >= 85%
+        // i zbliżone pole (<= 15% różnicy).
+        let exact_match = bot_inners.iter().enumerate().find(|&(idx, blp)| {
             !matched_bot[idx]
                 && bboxes_match(tlp.bbox, blp.bbox, 0.9)
                 && (tlp.area_abs - blp.area_abs).abs() <= tlp.area_abs * 0.06 + 3.0
-        }) else {
+        });
+        let found = exact_match.or_else(|| {
+            bot_inners.iter().enumerate().find(|&(idx, blp)| {
+                if matched_bot[idx] {
+                    return false;
+                }
+                let ix0 = tlp.bbox.0.max(blp.bbox.0);
+                let iy0 = tlp.bbox.1.max(blp.bbox.1);
+                let ix1 = tlp.bbox.2.min(blp.bbox.2);
+                let iy1 = tlp.bbox.3.min(blp.bbox.3);
+                if ix1 <= ix0 || iy1 <= iy0 {
+                    return false;
+                }
+                let inter_area = (ix1 - ix0) * (iy1 - iy0);
+                let ta = ((tlp.bbox.2 - tlp.bbox.0) * (tlp.bbox.3 - tlp.bbox.1)).max(1.0);
+                let ba = ((blp.bbox.2 - blp.bbox.0) * (blp.bbox.3 - blp.bbox.1)).max(1.0);
+                let min_bb_area = ta.min(ba);
+                let area_diff = (tlp.area_abs - blp.area_abs).abs();
+                inter_area >= min_bb_area * 0.85
+                    && area_diff <= tlp.area_abs.max(blp.area_abs) * 0.15 + 10.0
+            })
+        });
+        let Some((b_idx, _)) = found else {
             continue;
         };
         matched_bot[b_idx] = true;
@@ -1116,6 +1161,368 @@ fn detect_through_cutouts(
     }
 
     cutouts
+}
+
+/// Domyślne przedłużenie rowków i kieszeni ze STEP wychodzących na krawędź formatki (połowa kerfu 14 mm).
+/// Dzięki temu frez wyprowadza się na prosto bez zostawiania promienia narożnika na boku formatki,
+/// a jednocześnie nie narusza sąsiednich formatek w nestingu.
+pub const STEP_EDGE_EXTENSION_MM: f64 = 7.0;
+
+fn is_axis_aligned_rect_points(pts: &[Point2]) -> bool {
+    if pts.len() != 4 {
+        return false;
+    }
+    if pts.iter().any(|p| p.bulge.abs() > 1e-4) {
+        return false;
+    }
+    let (x0, y0, x1, y1) = contour_bbox(pts);
+    if (x1 - x0) < 0.5 || (y1 - y0) < 0.5 {
+        return false;
+    }
+    pts.iter().all(|p| {
+        ((p.x - x0).abs() <= 0.25 || (p.x - x1).abs() <= 0.25)
+            && ((p.y - y0).abs() <= 0.25 || (p.y - y1).abs() <= 0.25)
+    })
+}
+
+fn bboxes_overlap_or_touch(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64), tol: f64) -> bool {
+    a.0 <= b.2 + tol && a.2 >= b.0 - tol && a.1 <= b.3 + tol && a.3 >= b.1 - tol
+}
+
+fn rect_points_from_bbox(b: (f64, f64, f64, f64)) -> Vec<Point2> {
+    vec![
+        Point2 { x: round_mm(b.0), y: round_mm(b.1), radius2: None, bulge: 0.0, banded: false },
+        Point2 { x: round_mm(b.2), y: round_mm(b.1), radius2: None, bulge: 0.0, banded: false },
+        Point2 { x: round_mm(b.2), y: round_mm(b.3), radius2: None, bulge: 0.0, banded: false },
+        Point2 { x: round_mm(b.0), y: round_mm(b.3), radius2: None, bulge: 0.0, banded: false },
+    ]
+}
+
+/// Scala fragmenty płytszych prostokątnych kieszeni/rowków na tej samej stronie (`Face 5`/`Face 6`),
+/// które zostały rozdzielone na dwie lub więcej części przez głębsze pogłębienie (np. rowek LED 4 mm
+/// z gniazdem 15 mm lub otworem przelotowym pośrodku), oraz sortuje wszystkie `MillPocket`
+/// od najpłytszej do najgłębszej (`is_through` na końcu).
+pub fn merge_and_order_stepped_pockets(pockets: &mut Vec<Operation>) {
+    if pockets.is_empty() {
+        return;
+    }
+
+    // Iteracyjne scalanie: powtarzaj dopóki uda się połączyć jakąś parę fragmentów tego samego poziomu.
+    let mut merged_any = true;
+    while merged_any {
+        merged_any = false;
+        let n = pockets.len();
+        'outer: for i in 0..n {
+            let (face_i, depth_i, thru_i, bb_i) = match &pockets[i] {
+                Operation::MillPocket {
+                    face,
+                    depth,
+                    is_through,
+                    circle: None,
+                    contour,
+                    ..
+                } if !*is_through && is_axis_aligned_rect_points(contour) => {
+                    (*face, *depth, *is_through, contour_bbox(contour))
+                }
+                _ => continue,
+            };
+
+            for j in (i + 1)..n {
+                let (face_j, depth_j, thru_j, bb_j) = match &pockets[j] {
+                    Operation::MillPocket {
+                        face,
+                        depth,
+                        is_through,
+                        circle: None,
+                        contour,
+                        ..
+                    } if !*is_through && is_axis_aligned_rect_points(contour) => {
+                        (*face, *depth, *is_through, contour_bbox(contour))
+                    }
+                    _ => continue,
+                };
+
+                if face_i != face_j || thru_i || thru_j || (depth_i - depth_j).abs() > 0.15 {
+                    continue;
+                }
+
+                // Sprawdź, czy oba fragmenty leżą w jednym pasie osiowym (ta sama szerokość w Y lub X)
+                let same_y_band = (bb_i.1 - bb_j.1).abs() <= 1.0 && (bb_i.3 - bb_j.3).abs() <= 1.0;
+                let same_x_band = (bb_i.0 - bb_j.0).abs() <= 1.0 && (bb_i.2 - bb_j.2).abs() <= 1.0;
+                if !same_y_band && !same_x_band {
+                    continue;
+                }
+
+                // Czy fragmenty stykają się bezpośrednio albo są połączone przez głębszą kieszeń/otwór `k`?
+                let direct_touch = bboxes_overlap_or_touch(bb_i, bb_j, 0.8);
+                let bridged_by_deeper = !direct_touch
+                    && pockets.iter().enumerate().any(|(k, op_k)| {
+                        if k == i || k == j {
+                            return false;
+                        }
+                        match op_k {
+                            Operation::MillPocket {
+                                face: face_k,
+                                depth: depth_k,
+                                is_through: thru_k,
+                                circle,
+                                contour,
+                                ..
+                            } => {
+                                if *face_k != face_i {
+                                    return false;
+                                }
+                                let is_deeper = *thru_k || *depth_k > depth_i + 0.15;
+                                if !is_deeper {
+                                    return false;
+                                }
+                                let bb_k = if let Some((cx, cy, dia)) = *circle {
+                                    let r = dia * 0.5;
+                                    (cx - r, cy - r, cx + r, cy + r)
+                                } else {
+                                    contour_bbox(contour)
+                                };
+                                bboxes_overlap_or_touch(bb_i, bb_k, 1.5)
+                                    && bboxes_overlap_or_touch(bb_j, bb_k, 1.5)
+                            }
+                            _ => false,
+                        }
+                    });
+
+                if direct_touch || bridged_by_deeper {
+                    let union_bb = (
+                        bb_i.0.min(bb_j.0),
+                        bb_i.1.min(bb_j.1),
+                        bb_i.2.max(bb_j.2),
+                        bb_i.3.max(bb_j.3),
+                    );
+                    if let Operation::MillPocket { ref mut contour, .. } = pockets[i] {
+                        *contour = rect_points_from_bbox(union_bb);
+                    }
+                    pockets.remove(j);
+                    merged_any = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    // Kolejność wykonania: najpierw płytsze warstwy, potem głębsze, na końcu wycięcia przelotowe.
+    pockets.sort_by(|a, b| {
+        let key = |op: &Operation| -> (u8, u8, i64) {
+            match op {
+                Operation::MillPocket {
+                    face,
+                    depth,
+                    is_through,
+                    ..
+                } => (*face, if *is_through { 1 } else { 0 }, (*depth * 100.0).round() as i64),
+                _ => (9, 9, 0),
+            }
+        };
+        key(a).cmp(&key(b))
+    });
+}
+
+fn polygon_signed_area_p2(pts: &[Point2]) -> f64 {
+    let n = pts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    for i in 0..n {
+        let a = &pts[i];
+        let b = &pts[(i + 1) % n];
+        sum += a.x * b.y - b.x * a.y;
+    }
+    0.5 * sum
+}
+
+fn build_panel_edge_normals(outline: &[Point2], panel_l: f64, panel_w: f64) -> Vec<((f64, f64), (f64, f64), (f64, f64))> {
+    let fallback: Vec<Point2>;
+    let poly = if outline.len() >= 3 {
+        outline
+    } else {
+        fallback = rect_points_from_bbox((0.0, 0.0, panel_l, panel_w));
+        &fallback
+    };
+    let area = polygon_signed_area_p2(poly);
+    let out_sign = if area >= 0.0 { 1.0_f64 } else { -1.0_f64 };
+    let mut edges = Vec::with_capacity(poly.len());
+    for i in 0..poly.len() {
+        let p0 = &poly[i];
+        let p1 = &poly[(i + 1) % poly.len()];
+        let dx = p1.x - p0.x;
+        let dy = p1.y - p0.y;
+        let len = dx.hypot(dy);
+        if len < 0.5 {
+            continue;
+        }
+        edges.push((
+            (p0.x, p0.y),
+            (p1.x, p1.y),
+            (out_sign * dy / len, out_sign * (-dx / len)),
+        ));
+    }
+    edges
+}
+
+/// Przedłuża o `ext_mm` na zewnątrz krawędzie zamkniętej pętli frezowania (`MillPocket`),
+/// które są współliniowe z krawędziami zewnętrznymi formatki.
+fn extend_pocket_contour_at_part_edges(
+    contour: &mut [Point2],
+    part_edges: &[((f64, f64), (f64, f64), (f64, f64))],
+    ext_mm: f64,
+) {
+    let n = contour.len();
+    if n < 3 || part_edges.is_empty() || ext_mm <= 1e-4 {
+        return;
+    }
+    let tol = 1.5_f64;
+    let mut vert_normals: Vec<Vec<(f64, f64)>> = vec![Vec::new(); n];
+
+    for i in 0..n {
+        if contour[i].bulge.abs() > 1e-4 {
+            continue; // Łuki nie stanowią prostej krawędzi formatki
+        }
+        let j = (i + 1) % n;
+        let ax = contour[i].x;
+        let ay = contour[i].y;
+        let bx = contour[j].x;
+        let by = contour[j].y;
+        let sdx = bx - ax;
+        let sdy = by - ay;
+        let slen = sdx.hypot(sdy);
+        if slen < 0.5 {
+            continue;
+        }
+        let sux = sdx / slen;
+        let suy = sdy / slen;
+
+        for &((p0x, p0y), (p1x, p1y), out_n) in part_edges {
+            let edx = p1x - p0x;
+            let edy = p1y - p0y;
+            let elen = edx.hypot(edy);
+            if elen < 0.5 {
+                continue;
+            }
+            let eux = edx / elen;
+            let euy = edy / elen;
+            // Odcinek musi być współliniowy z krawędzią płyty (kierunek ±1)
+            if (sux * eux + suy * euy).abs() < 0.98 {
+                continue;
+            }
+            // Odległość obu końców od prostej krawędzi formatki
+            let da = ((ax - p0x) * out_n.0 + (ay - p0y) * out_n.1).abs();
+            let db = ((bx - p0x) * out_n.0 + (by - p0y) * out_n.1).abs();
+            if da > tol || db > tol {
+                continue;
+            }
+            // Zakres rzutów musi nachodzić na odcinek krawędzi płyty
+            let ta = (ax - p0x) * eux + (ay - p0y) * euy;
+            let tb = (bx - p0x) * eux + (by - p0y) * euy;
+            let tmin = ta.min(tb);
+            let tmax = ta.max(tb);
+            if tmax < -tol || tmin > elen + tol {
+                continue;
+            }
+            for &vi in &[i, j] {
+                let dup = vert_normals[vi]
+                    .iter()
+                    .any(|&(nx, ny)| nx * out_n.0 + ny * out_n.1 > 0.98);
+                if !dup {
+                    vert_normals[vi].push(out_n);
+                }
+            }
+            break;
+        }
+    }
+
+    for (i, norms) in vert_normals.into_iter().enumerate() {
+        if norms.is_empty() {
+            continue;
+        }
+        let mut sx = 0.0_f64;
+        let mut sy = 0.0_f64;
+        for (nx, ny) in norms {
+            sx += nx * ext_mm;
+            sy += ny * ext_mm;
+        }
+        contour[i].x = round_mm(contour[i].x + sx);
+        contour[i].y = round_mm(contour[i].y + sy);
+    }
+}
+
+/// Wspólny etap przedłużania frezowań ze STEP wychodzących na krawędź formatki.
+/// Działa identycznie dla DXF, podglądu i CIX (nie dotyka zewnętrznych plików DXF bez STEP).
+pub fn extend_milling_ops_at_part_edges(
+    grooves: &mut [Operation],
+    pockets: &mut [Operation],
+    outline: &[Point2],
+    panel_l: f64,
+    panel_w: f64,
+    ext_mm: f64,
+) {
+    if ext_mm <= 1e-4 {
+        return;
+    }
+    let part_edges = build_panel_edge_normals(outline, panel_l, panel_w);
+    let outline_segs = outline_segments_2d(outline);
+    let tol = 1.5_f64;
+
+    // 1. Rowki i wręgi (`Operation::Groove`) — przedłużenie otwartych końców na obrysie formatki
+    for op in grooves.iter_mut() {
+        if let Operation::Groove {
+            ref mut x,
+            ref mut y,
+            ref mut end_x,
+            ref mut end_y,
+            ..
+        } = *op
+        {
+            let dx = *end_x - *x;
+            let dy = *end_y - *y;
+            let len = dx.hypot(dy);
+            if len < 0.5 {
+                continue;
+            }
+            let ux = dx / len;
+            let uy = dy / len;
+            let start_on_edge = if !outline_segs.is_empty() {
+                dist_pt_to_segments(*x, *y, &outline_segs) <= tol
+            } else {
+                x.abs() <= tol || (*x - panel_l).abs() <= tol || y.abs() <= tol || (*y - panel_w).abs() <= tol
+            };
+            let end_on_edge = if !outline_segs.is_empty() {
+                dist_pt_to_segments(*end_x, *end_y, &outline_segs) <= tol
+            } else {
+                end_x.abs() <= tol
+                    || (*end_x - panel_l).abs() <= tol
+                    || end_y.abs() <= tol
+                    || (*end_y - panel_w).abs() <= tol
+            };
+            if start_on_edge {
+                *x = round_mm(*x - ux * ext_mm);
+                *y = round_mm(*y - uy * ext_mm);
+            }
+            if end_on_edge {
+                *end_x = round_mm(*end_x + ux * ext_mm);
+                *end_y = round_mm(*end_y + uy * ext_mm);
+            }
+        }
+    }
+
+    // 2. Kieszenie nieprzelotowe i wycięcia przelotowe (`Operation::MillPocket`, nieokrągłe)
+    for op in pockets.iter_mut() {
+        if let Operation::MillPocket {
+            circle: None,
+            ref mut contour,
+            ..
+        } = *op
+        {
+            extend_pocket_contour_at_part_edges(contour, &part_edges, ext_mm);
+        }
+    }
 }
 
 /// Sprawdza, czy pozioma ścianka `PLANE` (`0 < Z < T`) stanowi część pełnej geometrii 3D gniazda T-slot Lamello P14
@@ -2216,5 +2623,165 @@ mod multi_level_tests {
         });
         assert!(has_4mm, "Płytszy poziom kieszeni 4 mm powinien być wykryty");
         assert!(has_15mm, "Głębszy poziom kieszeni 15 mm powinien być wykryty");
+    }
+
+    #[test]
+    fn merges_shallow_pocket_split_by_deeper_pocket_and_orders_shallow_first() {
+        let mut pockets = vec![
+            // Głębsza kieszeń 15 mm (umieszczona specjalnie jako pierwsza, żeby sprawdzić sortowanie)
+            Operation::MillPocket {
+                face: 5,
+                depth: 15.0,
+                is_through: false,
+                circle: None,
+                contour: rect_points_from_bbox((100.0, 20.0, 150.0, 40.0)),
+                mill_config: MillPathConfig::with_lead(7.0),
+                informative_only: false,
+                target: Default::default(),
+            },
+            // Lewy fragment rowka LED 4 mm (x: 10..100, y: 24..36)
+            Operation::MillPocket {
+                face: 5,
+                depth: 4.0,
+                is_through: false,
+                circle: None,
+                contour: rect_points_from_bbox((10.0, 24.0, 100.0, 36.0)),
+                mill_config: MillPathConfig::with_lead(7.0),
+                informative_only: false,
+                target: Default::default(),
+            },
+            // Prawy fragment rowka LED 4 mm (x: 150..250, y: 24..36)
+            Operation::MillPocket {
+                face: 5,
+                depth: 4.0,
+                is_through: false,
+                circle: None,
+                contour: rect_points_from_bbox((150.0, 24.0, 250.0, 36.0)),
+                mill_config: MillPathConfig::with_lead(7.0),
+                informative_only: false,
+                target: Default::default(),
+            },
+        ];
+
+        merge_and_order_stepped_pockets(&mut pockets);
+
+        assert_eq!(pockets.len(), 2, "Oba fragmenty 4 mm powinny zostać scalone w jeden kontur");
+        let (d0, bb0) = match &pockets[0] {
+            Operation::MillPocket { depth, contour, .. } => (*depth, contour_bbox(contour)),
+            _ => panic!("expected MillPocket"),
+        };
+        let d1 = match &pockets[1] {
+            Operation::MillPocket { depth, .. } => *depth,
+            _ => panic!("expected MillPocket"),
+        };
+        assert!((d0 - 4.0).abs() < 0.01, "Najpierw płytsza warstwa 4 mm");
+        assert!((d1 - 15.0).abs() < 0.01, "Następnie głębsza warstwa 15 mm");
+        assert!((bb0.0 - 10.0).abs() < 0.01 && (bb0.2 - 250.0).abs() < 0.01);
+        assert!((bb0.1 - 24.0).abs() < 0.01 && (bb0.3 - 36.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn extends_groove_and_edge_pocket_but_not_internal_pocket() {
+        let outline = rect_points_from_bbox((0.0, 0.0, 300.0, 200.0));
+        let mut grooves = vec![Operation::Groove {
+            face: 5,
+            x: 0.0,
+            y: 50.0,
+            z: 18.0,
+            end_x: 300.0,
+            end_y: 50.0,
+            end_z: 18.0,
+            depth: 6.0,
+            width: 8.0,
+            tool_offset: "中".to_string(),
+            is_rabbet: false,
+            prefer_saw: false,
+            mill_config: MillPathConfig::with_lead(7.0),
+            target: Default::default(),
+        }];
+        let mut pockets = vec![
+            // Kieszeń otwarta na prawej krawędzi (x=300)
+            Operation::MillPocket {
+                face: 5,
+                depth: 18.0,
+                is_through: true,
+                circle: None,
+                contour: rect_points_from_bbox((250.0, 80.0, 300.0, 140.0)),
+                mill_config: MillPathConfig::with_lead(7.0),
+                informative_only: false,
+                target: Default::default(),
+            },
+            // Kieszeń wewnętrzna — NIE może się zmienić
+            Operation::MillPocket {
+                face: 5,
+                depth: 5.0,
+                is_through: false,
+                circle: None,
+                contour: rect_points_from_bbox((60.0, 80.0, 140.0, 120.0)),
+                mill_config: MillPathConfig::with_lead(7.0),
+                informative_only: false,
+                target: Default::default(),
+            },
+        ];
+
+        extend_milling_ops_at_part_edges(
+            &mut grooves,
+            &mut pockets,
+            &outline,
+            300.0,
+            200.0,
+            STEP_EDGE_EXTENSION_MM,
+        );
+
+        match &grooves[0] {
+            Operation::Groove { x, end_x, .. } => {
+                assert!((*x - -7.0).abs() < 0.01, "x={x}");
+                assert!((*end_x - 307.0).abs() < 0.01, "end_x={end_x}");
+            }
+            _ => unreachable!(),
+        }
+        let bb_edge = match &pockets[0] {
+            Operation::MillPocket { contour, .. } => contour_bbox(contour),
+            _ => unreachable!(),
+        };
+        assert!((bb_edge.0 - 250.0).abs() < 0.01);
+        assert!((bb_edge.2 - 307.0).abs() < 0.01, "Krawędź powinna być wysunięta na 307.0, jest {}", bb_edge.2);
+
+        let bb_inner = match &pockets[1] {
+            Operation::MillPocket { contour, .. } => contour_bbox(contour),
+            _ => unreachable!(),
+        };
+        assert!((bb_inner.0 - 60.0).abs() < 0.01 && (bb_inner.2 - 140.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn countertop_38mm_detects_full_sink_through_cutout_despite_bottom_undercut() {
+        let p = Path::new(
+            r"f:\User\vnsfdg2\Documents\Solid_Dock\STEP\Kuchnia_Zlew\Kucnia_EtapDrugi\Blat\S08_901_38x600x2717.step",
+        );
+        if !p.is_file() {
+            return;
+        }
+        let loaded = crate::load_step_panel(p, &ConvertOptions::default()).unwrap();
+        let has_sink_cutout = loaded.program.operations.iter().any(|op| {
+            if let Operation::MillPocket {
+                is_through: true,
+                depth,
+                contour,
+                ..
+            } = op
+            {
+                let bb = contour_bbox(contour);
+                let w = bb.2 - bb.0;
+                let h = bb.3 - bb.1;
+                (*depth - 38.0).abs() < 0.2 && w > 640.0 && h > 410.0
+            } else {
+                false
+            }
+        });
+        assert!(
+            has_sink_cutout,
+            "Pełny przelotowy otwór pod zlew (~657x430 mm, depth 38 mm) powinien być wykryty mimo małego podfrezowania od spodu"
+        );
     }
 }

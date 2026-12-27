@@ -82,12 +82,15 @@ fn allowed_orientations(part: &NestInputPart, rot_mode: NestRotationMode) -> (bo
             }
         };
     }
+    // Twarda ochrona słojów: formatka ze słojami zawsze układa się strzałką wzdłuż osi X płyty,
+    // niezależnie od kroku obrotu ustawionego w szufladzie Zaawansowane.
+    match part.grain {
+        GrainDirection::Length => return (true, false),
+        GrainDirection::Width => return (false, true),
+        GrainDirection::None => {}
+    }
     match rot_mode {
-        NestRotationMode::RespectGrain => match part.grain {
-            GrainDirection::Length => (true, false),
-            GrainDirection::Width => (false, true),
-            GrainDirection::None => (true, true),
-        },
+        NestRotationMode::RespectGrain => (true, false),
         NestRotationMode::Step90 | NestRotationMode::Step5 | NestRotationMode::Continuous => {
             (true, true)
         }
@@ -845,6 +848,7 @@ fn build_instance_with_pose(
         area_mm2: part.area_mm2,
         paired_slant,
         inside_frame: false,
+        parent_part: None,
         frozen: false,
     }
 }
@@ -932,6 +936,19 @@ pub(crate) fn is_right_triangle_or_trapezoid(part: &NestInputPart) -> bool {
 
 /// Czy formatka powinna zostać ułożona w szybkim przebiegu prostokątnym (`MaxRects` / `Gilotyna`).
 pub(crate) fn is_rect_pass_eligible(part: &NestInputPart, cfg: &NestConfig) -> bool {
+    if cfg.fill_frame_holes && !part.inner_holes.is_empty() {
+        let min_dim = cfg.min_hole_dim_mm.max(40.0);
+        let min_area = (min_dim * min_dim * 0.5).max(1_600.0);
+        let has_usable_hole = part.inner_holes.iter().any(|h| {
+            let (x0, y0, x1, y1) = crate::dxf_reader::poly_bbox(h);
+            (x1 - x0) >= min_dim
+                && (y1 - y0) >= min_dim
+                && crate::dxf_reader::polygon_unsigned_area(h) >= min_area
+        });
+        if has_usable_hole {
+            return false;
+        }
+    }
     if part.is_rectangular {
         return true;
     }

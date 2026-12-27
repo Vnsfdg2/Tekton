@@ -207,6 +207,7 @@ pub struct SavedProjectUiState {
     pub collapsed_csv_groups: Vec<String>,
     pub active_sheet_idx: usize,
     pub edge_waste_pct_by_pair: BTreeMap<String, f64>,
+    pub nest_group_mode: String,
 }
 
 impl Default for SavedProjectUiState {
@@ -221,6 +222,7 @@ impl Default for SavedProjectUiState {
             collapsed_csv_groups: Vec::new(),
             active_sheet_idx: 0,
             edge_waste_pct_by_pair: BTreeMap::new(),
+            nest_group_mode: "thickness".to_string(),
         }
     }
 }

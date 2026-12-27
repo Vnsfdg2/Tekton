@@ -24,7 +24,7 @@ use tekton_core::nesting::{NestInputPart, NestResult, NestedSheet};
 
 use crate::theme::*;
 use crate::ui_kit::{
-    self, BtnSpec, BtnVariant, Icon, btn, draw_icon, icon_btn, num_field_f64, segmented,
+    self, BtnSpec, BtnVariant, Icon, btn, draw_icon, num_field_f64, segmented,
     split_button,
 };
 
@@ -52,6 +52,8 @@ pub struct CixCutState {
     pub selected_step_idx: Option<usize>,
     /// Indeks wiersza aktualnie przeciąganego w zakładce `Kolejność` (Grab -> Move -> Drop).
     pub drag_order_idx: Option<usize>,
+    /// Rozwinięte grupy narzędzi w zakładce `Operacje`.
+    pub expanded_ops_tools: std::collections::HashSet<String>,
 
     // Kwadratowe ikony widoków w prawym dolnym rogu płótna
     pub show_order_numbers: bool,
@@ -78,6 +80,7 @@ impl Default for CixCutState {
             overrides: HashMap::new(),
             selected_step_idx: None,
             drag_order_idx: None,
+            expanded_ops_tools: std::collections::HashSet::new(),
             show_order_numbers: true,
             show_leadins: true,
             show_support: false,
@@ -221,26 +224,24 @@ pub fn draw_cix_left_panel(
 ) {
     let ctx = ui.ctx().clone();
 
-    // Nagłówek 30 px
-    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
-    ui.painter().rect_filled(hdr_rect, 0.0, BG_2);
-    ui.painter().line_segment(
-        [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
-        Stroke::new(1.0_f32, LINE),
-    );
-    draw_icon(
-        ui.painter(),
-        Icon::CutOrder,
-        Rect::from_center_size(Pos2::new(hdr_rect.left() + 16.0, hdr_rect.center().y), Vec2::splat(13.0)),
-        ACC_2,
-    );
-    ui.painter().text(
-        Pos2::new(hdr_rect.left() + 28.0, hdr_rect.center().y),
-        Align2::LEFT_CENTER,
-        "ROZKRÓJ CIX (BSOLID)",
-        FontId::proportional(FS_XS),
-        TX,
-    );
+    // Nagłówek 30 px — styl identyczny jak „NESTING 2D” w lewym panelu
+    Frame::NONE
+        .fill(BG_2)
+        .stroke(Stroke::new(1.0_f32, LINE))
+        .inner_margin(Margin::symmetric(12, 4))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width()).max(80.0_f32));
+            ui.set_height(22.0_f32);
+            ui.horizontal_centered(|ui| {
+                ui.label(
+                    egui::RichText::new("ROZKRÓJ CIX")
+                        .monospace()
+                        .size(11.5_f32)
+                        .strong()
+                        .color(ACC_2),
+                );
+            });
+        });
 
     // Pasek 3 zakładek: Arkusze | Kolejność | Operacje CIX
     let tabs_w = ui.available_width();
@@ -252,9 +253,9 @@ pub fn draw_cix_left_panel(
     );
 
     let tabs = [
-        (CixLeftTab::Sheets, "Arkusze"),
+        (CixLeftTab::Sheets, "Płyta"),
         (CixLeftTab::Order, "Kolejność"),
-        (CixLeftTab::Ops, "Operacje CIX"),
+        (CixLeftTab::Ops, "Operacje"),
     ];
     let tab_w = tabs_w / 3.0;
     for (idx, (tab, lbl)) in tabs.iter().enumerate() {
@@ -320,45 +321,210 @@ pub fn draw_cix_left_panel(
         .show(ui, |ui| {
             match cix.left_tab {
                 CixLeftTab::Sheets => {
+                    // Spójne z kartą Płyty w Nestingu (94 px, kwadratowy podgląd z kreskowaniem i maskowaniem formatek)
+                    let row_h = 94.0_f32;
+                    let preview_w = 94.0_f32;
                     for (idx, sh) in res.sheets.iter().enumerate() {
                         let sel = idx == sheet_idx;
                         let (r, resp) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 40.0),
+                            Vec2::new(ui.available_width(), row_h),
                             Sense::click(),
                         );
-                        let bg = if sel { BG_3 } else if resp.hovered() { BG_2 } else { BG_1 };
-                        ui.painter().rect_filled(r, 0.0, bg);
-                        if sel {
-                            ui.painter().line_segment(
-                                [r.left_top(), r.left_bottom()],
-                                Stroke::new(3.0_f32, ACC_2),
-                            );
-                        }
-                        ui.painter().line_segment(
-                            [r.left_bottom(), r.right_bottom()],
-                            Stroke::new(1.0_f32, LINE),
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let bg = if resp.hovered() { BG_3 } else { BG_2 };
+                        let util_col = if sh.utilization_pct >= 75.0 {
+                            Color32::from_rgb(34, 197, 94)
+                        } else if sh.utilization_pct >= 50.0 {
+                            ACC_2
+                        } else {
+                            Color32::from_rgb(255, 168, 60)
+                        };
+                        let p = ui.painter();
+                        p.rect_filled(r, 0.0_f32, bg);
+
+                        let split_x = (r.right() - preview_w).max(r.left() + 120.0_f32);
+                        let info_r = Rect::from_min_max(
+                            Pos2::new(r.left() + 11.0_f32, r.top() + 8.0_f32),
+                            Pos2::new(split_x - 10.0_f32, r.bottom() - 8.0_f32),
                         );
-                        ui.painter().text(
-                            Pos2::new(r.left() + 10.0, r.top() + 13.0),
-                            Align2::LEFT_CENTER,
-                            format!("Płyta {}  ·  {}", idx + 1, sh.material_group),
-                            FontId::proportional(FS_SM),
-                            if sel { TX } else { TX_2 },
+                        let prev_r = Rect::from_min_max(Pos2::new(split_x, r.top()), r.right_bottom());
+                        p.rect_filled(prev_r, 0.0_f32, BG_CANVAS);
+
+                        p.text(
+                            info_r.left_top(),
+                            Align2::LEFT_TOP,
+                            format!("Płyta {}", idx + 1),
+                            FontId::monospace(FS_MD + 0.5_f32),
+                            if sel { Color32::WHITE } else { TX },
                         );
-                        let sub = format!(
-                            "{}×{} mm · {} szt. · {:.1}%",
-                            sh.sheet_length.round() as i64,
-                            sh.sheet_width.round() as i64,
-                            sh.placed.len(),
-                            sh.utilization_pct
+                        p.text(
+                            Pos2::new(info_r.right(), info_r.top()),
+                            Align2::RIGHT_TOP,
+                            format!("{:.0}%", sh.utilization_pct),
+                            FontId::monospace(FS_MD),
+                            util_col,
                         );
-                        ui.painter().text(
-                            Pos2::new(r.left() + 10.0, r.top() + 28.0),
-                            Align2::LEFT_CENTER,
-                            sub,
+                        p.text(
+                            Pos2::new(info_r.left(), info_r.top() + 19.0_f32),
+                            Align2::LEFT_TOP,
+                            format!(
+                                "{} × {} mm",
+                                sh.sheet_length.round() as i64,
+                                sh.sheet_width.round() as i64
+                            ),
+                            FontId::monospace(FS_XS),
+                            TX_2,
+                        );
+                        let mut mat_job = egui::text::LayoutJob::simple_singleline(
+                            sh.material_group.clone(),
+                            FontId::proportional(FS_XS),
+                            TX_3,
+                        );
+                        mat_job.wrap = egui::text::TextWrapping {
+                            max_width: info_r.width().max(40.0_f32),
+                            max_rows: 1,
+                            break_anywhere: false,
+                            overflow_character: Some('…'),
+                        };
+                        let mat_g = p.layout_job(mat_job);
+                        p.galley(Pos2::new(info_r.left(), info_r.top() + 34.0_f32), mat_g, TX_3);
+
+                        let used_m2 = sh.used_area_mm2 * 1e-6;
+                        let bar_r = Rect::from_min_max(
+                            Pos2::new(info_r.left(), info_r.bottom() - 4.0_f32),
+                            Pos2::new(info_r.right(), info_r.bottom()),
+                        );
+                        let meta_y = bar_r.top() - 3.0_f32;
+                        p.text(
+                            Pos2::new(info_r.left(), meta_y),
+                            Align2::LEFT_BOTTOM,
+                            format!("{used_m2:.2} m²"),
+                            FontId::monospace(FS_XS),
+                            util_col,
+                        );
+                        p.text(
+                            Pos2::new(info_r.right(), meta_y),
+                            Align2::RIGHT_BOTTOM,
+                            format!("odpad {:.2} m²", sh.waste_m2),
                             FontId::monospace(FS_XS),
                             TX_3,
                         );
+                        p.rect_filled(bar_r, 0.0_f32, BG_0);
+                        let fill_w = bar_r.width()
+                            * (sh.utilization_pct as f32 / 100.0).clamp(0.0, 1.0);
+                        if fill_w > 0.0 {
+                            p.rect_filled(
+                                Rect::from_min_size(bar_r.left_top(), Vec2::new(fill_w, bar_r.height())),
+                                0.0_f32,
+                                util_col,
+                            );
+                        }
+
+                        // Miniatura rozkładu po prawej
+                        p.line_segment(
+                            [Pos2::new(split_x, r.top()), Pos2::new(split_x, r.bottom())],
+                            Stroke::new(1.0_f32, LINE),
+                        );
+                        let thumb_area = prev_r.shrink(8.0_f32);
+                        let sw = sh.sheet_length.max(1.0);
+                        let shh = sh.sheet_width.max(1.0);
+                        let scale = (thumb_area.width() as f64 / sw)
+                            .min(thumb_area.height() as f64 / shh) as f32;
+                        let draw_w = sw as f32 * scale;
+                        let draw_h = shh as f32 * scale;
+                        let ox = thumb_area.center().x - draw_w * 0.5;
+                        let oy = thumb_area.center().y - draw_h * 0.5;
+                        let sr = Rect::from_min_size(Pos2::new(ox, oy), Vec2::new(draw_w, draw_h));
+                        let to_scr = |px: f64, py: f64| -> Pos2 {
+                            Pos2::new(ox + px as f32 * scale, oy + draw_h - py as f32 * scale)
+                        };
+
+                        let hatch_stroke =
+                            Stroke::new(0.85_f32, Color32::from_rgba_unmultiplied(133, 142, 156, 55));
+                        let hp = p.with_clip_rect(sr);
+                        let mut hx = sr.left() - sr.height();
+                        while hx < sr.right() + sr.height() {
+                            hp.line_segment(
+                                [Pos2::new(hx, sr.bottom()), Pos2::new(hx + sr.height(), sr.top())],
+                                hatch_stroke,
+                            );
+                            hx += 6.5_f32;
+                        }
+
+                        let part_fill = Color32::from_rgba_unmultiplied(
+                            util_col.r(),
+                            util_col.g(),
+                            util_col.b(),
+                            105,
+                        );
+                        let part_stroke = Stroke::new(0.8_f32, util_col);
+                        // Ułożone formatki na miniaturze: najpierw nie-dzieci (z wyciętymi otworami), potem dzieci wewnątrz otworów
+                        let mut draw_order: Vec<usize> = (0..sh.placed.len()).collect();
+                        draw_order.sort_by_key(|&i| usize::from(sh.placed[i].inside_frame));
+                        for i in draw_order {
+                            let inst = &sh.placed[i];
+                            if inst.transformed_contour.len() >= 3 {
+                                let pts: Vec<Pos2> = inst
+                                    .transformed_contour
+                                    .iter()
+                                    .map(|pt| to_scr(pt[0], pt[1]))
+                                    .collect();
+                                crate::viewport::draw_filled_concave_poly(p, &pts, BG_CANVAS);
+                                crate::viewport::draw_filled_concave_poly(p, &pts, part_fill);
+                                let mut closed = pts;
+                                if let Some(&first) = closed.first() {
+                                    closed.push(first);
+                                    p.add(Shape::line(closed, part_stroke));
+                                }
+                                // Wytnij faktyczne otwory wewnętrzne (tło BG_CANVAS + obrys)
+                                if let Some(part) = inputs.iter().find(|x| x.part_id == inst.part_id)
+                                {
+                                    let rot_rad = inst.rotation_deg.to_radians();
+                                    for hole in &part.inner_holes {
+                                        if hole.len() >= 3 {
+                                            let h_pts: Vec<Pos2> = hole
+                                                .iter()
+                                                .map(|&pt| {
+                                                    let w = tekton_core::nesting::transform_pt(
+                                                        pt,
+                                                        inst.reflected,
+                                                        rot_rad,
+                                                        inst.tx,
+                                                        inst.ty,
+                                                    );
+                                                    to_scr(w[0], w[1])
+                                                })
+                                                .collect();
+                                            crate::viewport::draw_filled_concave_poly(
+                                                p,
+                                                &h_pts,
+                                                BG_CANVAS,
+                                            );
+                                            p.add(Shape::closed_line(h_pts, part_stroke));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        p.rect_stroke(
+                            sr,
+                            0.0_f32,
+                            Stroke::new(1.1_f32, Color32::from_rgb(86, 94, 109)),
+                            StrokeKind::Inside,
+                        );
+
+                        if sel {
+                            p.rect_filled(
+                                Rect::from_min_size(r.left_top(), Vec2::new(3.0_f32, r.height())),
+                                0.0_f32,
+                                ACC_2,
+                            );
+                        }
+                        p.line_segment(
+                            [r.left_bottom(), r.right_bottom()],
+                            Stroke::new(1.0_f32, LINE),
+                        );
+
                         if resp.clicked() {
                             *active_sheet_idx = idx;
                             cix.selected_step_idx = None;
@@ -380,7 +546,7 @@ pub fn draw_cix_left_panel(
                         let sel = cix.selected_step_idx == Some(k);
                         let is_dragging_me = cix.drag_order_idx == Some(k);
                         let (r, resp) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 34.0),
+                            Vec2::new(ui.available_width(), 54.0_f32),
                             Sense::click_and_drag(),
                         );
                         row_rects.push(r);
@@ -392,71 +558,135 @@ pub fn draw_cix_left_panel(
                             cix.selected_step_idx = Some(k);
                         }
 
+                        let cls_col = class_color(st.class);
+                        let sup_col = support_color(st.lead_in.edge_support);
+                        let sup_pct = (st.lead_in.edge_support * 100.0).round() as i32;
                         let bg = if is_dragging_me {
                             BG_PRI
-                        } else if sel {
+                        } else if sel || resp.hovered() {
                             BG_3
-                        } else if resp.hovered() {
-                            BG_2
                         } else {
-                            BG_1
+                            BG_2
                         };
-                        ui.painter().rect_filled(r, 0.0, bg);
-                        if sel || is_dragging_me {
-                            ui.painter().line_segment(
-                                [r.left_top(), r.left_bottom()],
-                                Stroke::new(3.0_f32, ACC_2),
-                            );
-                        }
-                        ui.painter().line_segment(
-                            [r.left_bottom(), r.right_bottom()],
-                            Stroke::new(1.0_f32, LINE),
-                        );
+                        let p = ui.painter();
+                        p.rect_filled(r, 0.0_f32, bg);
 
-                        // Numer kolejności
-                        let num_rect = Rect::from_min_size(
-                            Pos2::new(r.left() + 6.0, r.center().y - 9.0),
-                            Vec2::new(22.0, 18.0),
-                        );
-                        ui.painter().rect_filled(num_rect, 0.0, class_color(st.class));
-                        ui.painter().text(
-                            num_rect.center(),
+                        // Pasek pełnej wysokości w kolorze typu formatki z numerem kolejności
+                        let num_strip = Rect::from_min_size(r.left_top(), Vec2::new(28.0_f32, r.height()));
+                        p.rect_filled(num_strip, 0.0_f32, cls_col);
+                        p.text(
+                            num_strip.center(),
                             Align2::CENTER_CENTER,
                             format!("{}", k + 1),
-                            FontId::monospace(FS_XS),
+                            FontId::monospace(FS_SM),
                             Color32::WHITE,
                         );
 
-                        // Nazwa i wymiary
-                        let title = format!(
-                            "{}  ({}×{})",
-                            st.name,
-                            st.bbox_w.round() as i64,
-                            st.bbox_h.round() as i64
-                        );
-                        ui.painter().text(
-                            Pos2::new(r.left() + 34.0, r.top() + 11.0),
-                            Align2::LEFT_CENTER,
-                            title,
-                            FontId::proportional(FS_SM),
-                            if sel || is_dragging_me { TX } else { TX_2 },
+                        // Wariant 4: prawa kolumna 60 px łączy podgląd wejścia (stały prostokąt) + podp. % pod spodem
+                        let prev_w = 60.0_f32;
+                        let prev_r = Rect::from_min_max(
+                            Pos2::new((r.right() - prev_w).max(num_strip.right() + 90.0_f32), r.top()),
+                            r.right_bottom(),
                         );
 
-                        // Podparcie + tag klasy + czy ręczne wejście
-                        let sup_pct = (st.lead_in.edge_support * 100.0).round() as i32;
-                        let mode_lbl = if st.lead_in.is_manual {
-                            "ręczne"
-                        } else if st.lead_in.is_plinth_offset {
-                            "cokół 100mm"
-                        } else {
-                            "środek"
+                        // Lewa kolumna info (maksimum miejsca na nazwę)
+                        let info_r = Rect::from_min_max(
+                            Pos2::new(num_strip.right() + 10.0_f32, r.top() + 8.0_f32),
+                            Pos2::new(prev_r.left() - 10.0_f32, r.bottom() - 8.0_f32),
+                        );
+                        let mut title_job = egui::text::LayoutJob::simple_singleline(
+                            st.name.clone(),
+                            FontId::monospace(FS_SM),
+                            if sel || is_dragging_me { Color32::WHITE } else { TX },
+                        );
+                        title_job.wrap = egui::text::TextWrapping {
+                            max_width: info_r.width().max(40.0_f32),
+                            max_rows: 1,
+                            break_anywhere: false,
+                            overflow_character: Some('…'),
                         };
-                        ui.painter().text(
-                            Pos2::new(r.left() + 34.0, r.top() + 24.5),
+                        let title_g = p.layout_job(title_job);
+                        p.galley(info_r.left_top(), title_g, TX);
+
+                        // Wiersz 2: badge klasy + wymiar
+                        let badge_r = Rect::from_min_size(
+                            Pos2::new(info_r.left(), info_r.bottom() - 16.0_f32),
+                            Vec2::new(34.0_f32, 16.0_f32),
+                        );
+                        p.rect_filled(badge_r, 0.0_f32, BG_1);
+                        p.rect_stroke(badge_r, 0.0_f32, Stroke::new(1.0_f32, LINE_2), StrokeKind::Inside);
+                        p.rect_filled(
+                            Rect::from_min_size(badge_r.left_top(), Vec2::new(2.0_f32, badge_r.height())),
+                            0.0_f32,
+                            cls_col,
+                        );
+                        p.text(
+                            Pos2::new(badge_r.center().x + 1.0_f32, badge_r.center().y),
+                            Align2::CENTER_CENTER,
+                            st.class.short_tag(),
+                            FontId::monospace(9.5_f32),
+                            TX_2,
+                        );
+                        p.text(
+                            Pos2::new(badge_r.right() + 8.0_f32, badge_r.center().y),
                             Align2::LEFT_CENTER,
-                            format!("{} · podp. {}% · {}", st.class.short_tag(), sup_pct, mode_lbl),
+                            format!(
+                                "{} × {} mm",
+                                st.bbox_w.round() as i64,
+                                st.bbox_h.round() as i64
+                            ),
                             FontId::monospace(FS_XS),
-                            support_color(st.lead_in.edge_support),
+                            TX_3,
+                        );
+
+                        // Prawa kolumna: stały nieproporcjonalny prostokąt z krawędzią/kropką wejścia + % podparcia
+                        p.rect_filled(prev_r, 0.0_f32, BG_CANVAS);
+                        p.line_segment([prev_r.left_top(), prev_r.left_bottom()], Stroke::new(1.0_f32, LINE));
+                        let box_r = Rect::from_center_size(
+                            Pos2::new(prev_r.center().x, prev_r.top() + 20.0_f32),
+                            Vec2::new(28.0_f32, 18.0_f32),
+                        );
+                        p.rect_filled(box_r, 0.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 9));
+                        p.rect_stroke(
+                            box_r,
+                            0.0_f32,
+                            Stroke::new(1.0_f32, Color32::from_rgb(82, 91, 107)),
+                            StrokeKind::Inside,
+                        );
+                        let cx_mm = 0.5 * (st.bbox_min[0] + st.bbox_max[0]);
+                        let cy_mm = 0.5 * (st.bbox_min[1] + st.bbox_max[1]);
+                        let dx_mm = st.lead_in.start[0] - cx_mm;
+                        let dy_mm = st.lead_in.start[1] - cy_mm;
+                        let nx = dx_mm / st.bbox_w.max(1.0);
+                        let ny = dy_mm / st.bbox_h.max(1.0);
+                        let edge_stroke = Stroke::new(2.2_f32, sup_col);
+                        let dot_pos = if nx.abs() > ny.abs() {
+                            if nx < 0.0 {
+                                p.line_segment([box_r.left_top(), box_r.left_bottom()], edge_stroke);
+                                Pos2::new(box_r.left(), box_r.center().y)
+                            } else {
+                                p.line_segment([box_r.right_top(), box_r.right_bottom()], edge_stroke);
+                                Pos2::new(box_r.right(), box_r.center().y)
+                            }
+                        } else if ny < 0.0 {
+                            p.line_segment([box_r.left_bottom(), box_r.right_bottom()], edge_stroke);
+                            Pos2::new(box_r.center().x, box_r.bottom())
+                        } else {
+                            p.line_segment([box_r.left_top(), box_r.right_top()], edge_stroke);
+                            Pos2::new(box_r.center().x, box_r.top())
+                        };
+                        p.circle_filled(dot_pos, 2.8_f32, sup_col);
+                        p.text(
+                            Pos2::new(prev_r.center().x, prev_r.bottom() - 10.0_f32),
+                            Align2::CENTER_CENTER,
+                            format!("{sup_pct}%"),
+                            FontId::monospace(FS_XS),
+                            sup_col,
+                        );
+
+                        p.line_segment(
+                            [r.left_bottom(), r.right_bottom()],
+                            Stroke::new(1.0_f32, LINE),
                         );
 
                         if resp.hovered() {
@@ -524,135 +754,209 @@ pub fn draw_cix_left_panel(
                 }
                 CixLeftTab::Ops => {
                     if let Some(ops) = cix.ops_cache.get(&sheet_idx).cloned() {
-                        // Ostrzeżenia (brak wiertła w tabeli)
-                        if !ops.warnings.is_empty() {
-                            Frame::NONE
-                                .fill(Color32::from_rgb(48, 28, 22))
-                                .stroke(Stroke::new(1.0_f32, WARN))
-                                .inner_margin(Margin::same(6))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "Ostrzeżenia ({})",
-                                            ops.warnings.len()
-                                        ))
-                                        .size(FS_XS)
-                                        .color(WARN)
-                                        .strong(),
-                                    );
-                                    for w in ops.warnings.iter().take(8) {
-                                        ui.label(egui::RichText::new(w).size(FS_XS).color(TX));
-                                    }
-                                });
-                            ui.add_space(6.0);
+                        // Wariant B bez paska filtrów: grupowanie wg narzędzia (tnm), klik rozwija szczegóły
+                        struct ToolGroup {
+                            tnm: String,
+                            color: Color32,
+                            is_warn: bool,
+                            unit_lbl: &'static str,
+                            items: Vec<(String, String, String)>, // (op_id, part_name, right_info)
                         }
+                        let mut groups: Vec<ToolGroup> = Vec::new();
+                        let mut tnm_to_idx: HashMap<String, usize> = HashMap::new();
+                        let yellow = Color32::from_rgb(234, 179, 8);
+                        let peach = Color32::from_rgb(255, 168, 60);
 
-                        draw_ops_section_hdr(
-                            ui,
-                            Icon::Drill,
-                            &format!("Wiercenia B_GEO ({})", ops.drills.len()),
-                        );
-                        for d in &ops.drills {
-                            draw_ops_row(
-                                ui,
-                                &format!("{}  ·  {}", d.op_id, d.tnm),
-                                &format!("{}  ({:.0}, {:.0})", d.part_name, d.x, d.y),
-                            );
-                        }
-
-                        if !ops.ref_geoms.is_empty() {
-                            draw_ops_section_hdr(
-                                ui,
-                                Icon::Circle,
-                                &format!("Sama geometria GEO bez operacji ({})", ops.ref_geoms.len()),
-                            );
-                        }
-
-                        draw_ops_section_hdr(
-                            ui,
-                            Icon::Edit,
-                            &format!("Rowki ROUTG CRC=5 CW ({})", ops.grooves.len()),
-                        );
-                        for g in &ops.grooves {
-                            draw_ops_row(
-                                ui,
-                                &format!("{}  DP {:.1}", g.tnm, g.depth_mm),
-                                &format!("{}  [{}]", g.part_name, g.layer),
-                            );
-                        }
-
-                        if !ops.inner_cutouts.is_empty() {
-                            draw_ops_section_hdr(
-                                ui,
-                                Icon::Edit,
-                                &format!(
-                                    "Wycięcia wewnętrzne ROUTG CRC=5 CW ({})",
-                                    ops.inner_cutouts.len()
-                                ),
-                            );
-                            for ic in &ops.inner_cutouts {
-                                draw_ops_row(
-                                    ui,
-                                    &format!("[{}]  {}  DP {}", ic.op_id, ic.tnm, ic.dp),
-                                    &format!("{}  [{}]", ic.part_name, ic.layer),
-                                );
+                        let ensure_grp = |groups: &mut Vec<ToolGroup>,
+                                          map: &mut HashMap<String, usize>,
+                                          tnm: &str,
+                                          unit_lbl: &'static str|
+                         -> usize {
+                            if let Some(&gi) = map.get(tnm) {
+                                return gi;
                             }
+                            let is_warn = tnm.to_uppercase().contains("BRAK");
+                            let color = if is_warn {
+                                yellow
+                            } else if unit_lbl == "rowk." || unit_lbl == "wyc." {
+                                peach
+                            } else if unit_lbl == "cięć" {
+                                OK
+                            } else {
+                                ACC_2
+                            };
+                            let gi = groups.len();
+                            map.insert(tnm.to_string(), gi);
+                            groups.push(ToolGroup {
+                                tnm: tnm.to_string(),
+                                color,
+                                is_warn,
+                                unit_lbl,
+                                items: Vec::new(),
+                            });
+                            gi
+                        };
+
+                        for d in &ops.drills {
+                            let gi = ensure_grp(&mut groups, &mut tnm_to_idx, &d.tnm, "otw.");
+                            groups[gi].items.push((
+                                d.op_id.clone(),
+                                d.part_name.clone(),
+                                format!("{:.0}, {:.0}", d.x, d.y),
+                            ));
+                        }
+                        for g in &ops.grooves {
+                            let gi = ensure_grp(&mut groups, &mut tnm_to_idx, &g.tnm, "rowk.");
+                            groups[gi].items.push((
+                                format!("DP {:.1}", g.depth_mm),
+                                g.part_name.clone(),
+                                g.layer.clone(),
+                            ));
+                        }
+                        for ic in &ops.inner_cutouts {
+                            let gi = ensure_grp(&mut groups, &mut tnm_to_idx, &ic.tnm, "wyc.");
+                            groups[gi].items.push((
+                                ic.op_id.clone(),
+                                ic.part_name.clone(),
+                                format!("DP {}", ic.dp),
+                            ));
+                        }
+                        for c in &ops.cutouts {
+                            let gi = ensure_grp(&mut groups, &mut tnm_to_idx, &c.tnm, "cięć");
+                            groups[gi].items.push((
+                                format!("#{} {}", c.order_idx, c.part_code),
+                                c.part_name.clone(),
+                                format!("DP {}", c.dp),
+                            ));
                         }
 
-                        draw_ops_section_hdr(
-                            ui,
-                            Icon::CutOrder,
-                            &format!("Rozkrój ROUTG CRC=6 CCW ({})", ops.cutouts.len()),
-                        );
-                        for c in &ops.cutouts {
-                            draw_ops_row(
-                                ui,
-                                &format!("#{}  [{}]  {}  DP {}", c.order_idx, c.part_code, c.tnm, c.dp),
-                                &format!("{}  ({} odc.)", c.part_name, c.ccw_path.len().saturating_sub(1)),
+                        for grp in groups {
+                            let is_open = cix.expanded_ops_tools.contains(&grp.tnm);
+                            let (hr, hresp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 44.0_f32),
+                                Sense::click(),
                             );
+                            let hresp = hresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let hp = ui.painter();
+                            hp.rect_filled(hr, 0.0_f32, if hresp.hovered() { BG_3 } else { BG_2 });
+                            hp.rect_filled(
+                                Rect::from_min_size(hr.left_top(), Vec2::new(3.0_f32, hr.height())),
+                                0.0_f32,
+                                grp.color,
+                            );
+                            hp.line_segment(
+                                [hr.left_bottom(), hr.right_bottom()],
+                                Stroke::new(1.0_f32, LINE),
+                            );
+                            draw_icon(
+                                hp,
+                                if is_open {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::ChevronRight
+                                },
+                                Rect::from_center_size(
+                                    Pos2::new(hr.left() + 14.0_f32, hr.center().y),
+                                    Vec2::splat(11.0_f32),
+                                ),
+                                TX_3,
+                            );
+                            hp.text(
+                                Pos2::new(hr.left() + 26.0_f32, hr.top() + 13.0_f32),
+                                Align2::LEFT_CENTER,
+                                &grp.tnm,
+                                FontId::monospace(FS_SM),
+                                if grp.is_warn { yellow } else { TX },
+                            );
+                            let sub_txt = if grp.is_warn {
+                                "BRAK w głowicy!".to_string()
+                            } else {
+                                format!("{} pozycji", grp.items.len())
+                            };
+                            hp.text(
+                                Pos2::new(hr.left() + 26.0_f32, hr.top() + 29.0_f32),
+                                Align2::LEFT_CENTER,
+                                sub_txt,
+                                FontId::proportional(FS_XS),
+                                if grp.is_warn { yellow } else { TX_3 },
+                            );
+                            hp.text(
+                                Pos2::new(hr.right() - 10.0_f32, hr.center().y),
+                                Align2::RIGHT_CENTER,
+                                format!("{} {}", grp.items.len(), grp.unit_lbl),
+                                FontId::monospace(FS_XS),
+                                grp.color,
+                            );
+
+                            if hresp.clicked() {
+                                if !cix.expanded_ops_tools.remove(&grp.tnm) {
+                                    cix.expanded_ops_tools.insert(grp.tnm.clone());
+                                }
+                            }
+
+                            if is_open {
+                                for (op_id, part_name, right_info) in &grp.items {
+                                    let (dr, _) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), 24.0_f32),
+                                        Sense::hover(),
+                                    );
+                                    let dp = ui.painter();
+                                    dp.rect_filled(dr, 0.0_f32, BG_0);
+                                    dp.rect_filled(
+                                        Rect::from_min_size(
+                                            dr.left_top(),
+                                            Vec2::new(
+                                                3.0_f32,
+                                                dr.height(),
+                                            ),
+                                        ),
+                                        0.0_f32,
+                                        Color32::from_rgba_unmultiplied(
+                                            grp.color.r(),
+                                            grp.color.g(),
+                                            grp.color.b(),
+                                            90,
+                                        ),
+                                    );
+                                    dp.line_segment(
+                                        [dr.left_bottom(), dr.right_bottom()],
+                                        Stroke::new(1.0_f32, LINE),
+                                    );
+                                    let right_g = dp.layout_no_wrap(
+                                        right_info.clone(),
+                                        FontId::monospace(FS_XS),
+                                        TX_2,
+                                    );
+                                    let rw = right_g.size().x;
+                                    dp.galley(
+                                        Pos2::new(dr.right() - 10.0_f32 - rw, dr.top() + 5.0_f32),
+                                        right_g,
+                                        TX_2,
+                                    );
+                                    let mut left_job = egui::text::LayoutJob::simple_singleline(
+                                        format!("{op_id}  {part_name}"),
+                                        FontId::monospace(FS_XS),
+                                        if grp.is_warn { yellow } else { TX_3 },
+                                    );
+                                    left_job.wrap = egui::text::TextWrapping {
+                                        max_width: (dr.width() - rw - 32.0_f32).max(40.0_f32),
+                                        max_rows: 1,
+                                        break_anywhere: false,
+                                        overflow_character: Some('…'),
+                                    };
+                                    let lg = dp.layout_job(left_job);
+                                    dp.galley(
+                                        Pos2::new(dr.left() + 14.0_f32, dr.top() + 5.0_f32),
+                                        lg,
+                                        TX_3,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
             }
         });
-}
-
-fn draw_ops_section_hdr(ui: &mut Ui, icon: Icon, title: &str) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
-    ui.painter().rect_filled(r, 0.0, BG_2);
-    ui.painter().line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0_f32, LINE));
-    draw_icon(
-        ui.painter(),
-        icon,
-        Rect::from_center_size(Pos2::new(r.left() + 14.0, r.center().y), Vec2::splat(11.5)),
-        ACC_2,
-    );
-    ui.painter().text(
-        Pos2::new(r.left() + 26.0, r.center().y),
-        Align2::LEFT_CENTER,
-        title,
-        FontId::proportional(FS_XS),
-        TX,
-    );
-}
-
-fn draw_ops_row(ui: &mut Ui, top: &str, sub: &str) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
-    ui.painter().line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0_f32, LINE));
-    ui.painter().text(
-        Pos2::new(r.left() + 10.0, r.top() + 10.0),
-        Align2::LEFT_CENTER,
-        top,
-        FontId::monospace(FS_XS),
-        TX,
-    );
-    ui.painter().text(
-        Pos2::new(r.left() + 10.0, r.top() + 22.0),
-        Align2::LEFT_CENTER,
-        sub,
-        FontId::proportional(FS_XS),
-        TX_3,
-    );
 }
 
 /// Rysuje dolny pasek w trybie `Rozkrój CIX`:
@@ -708,170 +1012,482 @@ pub fn draw_cix_bottom_bar(
                 .inner_margin(Margin::symmetric(12, 6)),
         )
         .show_inside(ui, |ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            // Przygotuj wagi czasu cięcia (Wariant C) z planu rozkroju lub obwodu formatek
+            let plan_opt = cix.plans.get(&active_sheet_idx);
+            let weights: Vec<(f32, String)> = if let Some(plan) = plan_opt {
+                if !plan.steps.is_empty() {
+                    plan.steps
+                        .iter()
+                        .map(|st| {
+                            let perim = 2.0 * (st.bbox_w + st.bbox_h).max(50.0);
+                            let w = (perim / 133.0 + st.rapid_travel_mm / 500.0 + 2.5).max(1.5)
+                                as f32;
+                            (w, st.name.clone())
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else if let Some(sh) = active_sheet {
+                sh.placed
+                    .iter()
+                    .map(|inst| {
+                        let perim = 2.0 * (inst.bbox_w + inst.bbox_h).max(50.0);
+                        ((perim / 133.0 + 2.5).max(1.5) as f32, inst.name.clone())
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let total_w: f32 = weights.iter().map(|(w, _)| *w).sum::<f32>().max(1.0);
+            let n_segs = weights.len();
 
-                // 1. Start rozkroju (optymalizacja ILS)
-                if btn(
-                    ui,
-                    BtnSpec::new("cix_start_ils_btn", "Start rozkroju")
-                        .icon(Icon::Play)
-                        .variant(BtnVariant::Success)
-                        .height(H_BAR_CTRL)
-                        .min_width(142.0)
-                        .enabled(has_sheets)
-                        .disabled_reason("Najpierw ułóż arkusze w trybie Układanie")
-                        .hint("Uruchom optymalizację kolejności cięcia i wejść ILS dla płyt"),
-                )
-                .clicked()
-                {
-                    if let Some(res) = result {
-                        cix.recompute_all_sheets(res, inputs, cfg);
+            let mut active_idx = 0usize;
+            let mut active_frac = 0.0_f32;
+            if n_segs > 0 {
+                let target = cix.sim_t.clamp(0.0, 1.0) * total_w;
+                let mut acc = 0.0_f32;
+                for (i, (w, _)) in weights.iter().enumerate() {
+                    if target <= acc + *w || i + 1 == n_segs {
+                        active_idx = i;
+                        active_frac = ((target - acc) / (*w).max(0.001)).clamp(0.0, 1.0);
+                        break;
+                    }
+                    acc += *w;
+                }
+            }
+
+            let fmt_mm_ss = |secs: f32| -> String {
+                let s = secs.max(0.0).round() as u32;
+                format!("{}:{:02}", s / 60, s % 60)
+            };
+            let est_total_secs = if n_segs == 0 {
+                0.0
+            } else {
+                total_w
+            };
+            let cur_secs = est_total_secs * cix.sim_t.clamp(0.0, 1.0);
+
+            // Czysty układ od lewej do prawej (nic nie znika ani nie nachodzi na siebie!):
+            // [◀] [▶] [▶|] [|◀] | [Wariant C — oś czasu] | [1:08 / 6:26] | [1×|2×|4×] | [Eksport CIX ▾] [Start rozkroju]
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                let btn_sz = H_BAR_CTRL;
+                // 1) Krok wstecz [◀]
+                let (prev_r, prev_resp) =
+                    ui.allocate_exact_size(Vec2::splat(btn_sz), Sense::click());
+                let prev_resp = prev_resp.on_hover_text("Poprzednia formatka");
+                let prev_resp = if has_sheets {
+                    prev_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                } else {
+                    prev_resp
+                };
+                let pp = ui.painter();
+                pp.rect_filled(
+                    prev_r,
+                    0.0,
+                    if has_sheets && prev_resp.hovered() { BG_3 } else { BG_2 },
+                );
+                pp.rect_stroke(prev_r, 0.0_f32, Stroke::new(1.0_f32, LINE_2), StrokeKind::Inside);
+                let pc = prev_r.center();
+                pp.add(Shape::convex_polygon(
+                    vec![
+                        Pos2::new(pc.x - 4.5, pc.y),
+                        Pos2::new(pc.x + 3.5, pc.y - 5.0),
+                        Pos2::new(pc.x + 3.5, pc.y + 5.0),
+                    ],
+                    if !has_sheets { TX_3 } else if prev_resp.hovered() { Color32::WHITE } else { TX_2 },
+                    Stroke::NONE,
+                ));
+                if has_sheets && prev_resp.clicked() && n_segs > 0 {
+                    let prev_i = active_idx.saturating_sub(1);
+                    let sum_before: f32 = weights.iter().take(prev_i).map(|(w, _)| *w).sum();
+                    cix.sim_t = (sum_before / total_w).clamp(0.0, 1.0);
+                    cix.sim_playing = false;
+                }
+
+                // 2) Odtwórz / Pauza [▶ / ❚❚]
+                let (play_r, play_resp) =
+                    ui.allocate_exact_size(Vec2::splat(btn_sz), Sense::click());
+                let play_resp = play_resp.on_hover_text("Odtwórz / zatrzymaj symulację (Spacja)");
+                let play_resp = if has_sheets {
+                    play_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                } else {
+                    play_resp
+                };
+                let plp = ui.painter();
+                plp.rect_filled(
+                    play_r,
+                    0.0,
+                    if !has_sheets {
+                        BG_2
+                    } else if play_resp.hovered() {
+                        BG_PRI_HOV
+                    } else {
+                        BG_PRI
+                    },
+                );
+                plp.rect_stroke(
+                    play_r,
+                    0.0,
+                    Stroke::new(1.0_f32, if has_sheets { ACC_2 } else { LINE_2 }),
+                    StrokeKind::Inside,
+                );
+                draw_icon(
+                    plp,
+                    if cix.sim_playing { Icon::Pause } else { Icon::Play },
+                    Rect::from_center_size(play_r.center(), Vec2::splat(13.0)),
+                    if has_sheets { Color32::WHITE } else { TX_3 },
+                );
+                if has_sheets && play_resp.clicked() {
+                    if cix.sim_t >= 0.999 {
                         cix.sim_t = 0.0;
-                        cix.sim_playing = false;
-                        if let Some(p) = cix.plans.get(&active_sheet_idx) {
-                            *status_msg = Some(format!(
-                                "Rozkrój ILS ({}): koszt {:.1} → {:.1}, jazda {:.1} m ({:.0} ms)",
-                                p.winning_start_name,
-                                p.start_cost,
-                                p.cost.total,
-                                p.cost.total_travel_mm / 1000.0,
-                                p.compute_ms
-                            ));
+                    }
+                    cix.sim_playing = !cix.sim_playing;
+                }
+
+                // 3) Krok dalej [▶|]
+                let (next_r, next_resp) =
+                    ui.allocate_exact_size(Vec2::splat(btn_sz), Sense::click());
+                let next_resp = next_resp.on_hover_text("Następna formatka");
+                let next_resp = if has_sheets {
+                    next_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                } else {
+                    next_resp
+                };
+                let np = ui.painter();
+                np.rect_filled(
+                    next_r,
+                    0.0,
+                    if has_sheets && next_resp.hovered() { BG_3 } else { BG_2 },
+                );
+                np.rect_stroke(next_r, 0.0_f32, Stroke::new(1.0_f32, LINE_2), StrokeKind::Inside);
+                let nc = next_r.center();
+                let n_col = if !has_sheets { TX_3 } else if next_resp.hovered() { Color32::WHITE } else { TX_2 };
+                np.add(Shape::convex_polygon(
+                    vec![
+                        Pos2::new(nc.x + 2.0, nc.y),
+                        Pos2::new(nc.x - 5.5, nc.y - 5.0),
+                        Pos2::new(nc.x - 5.5, nc.y + 5.0),
+                    ],
+                    n_col,
+                    Stroke::NONE,
+                ));
+                np.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(nc.x + 3.5, nc.y - 5.0),
+                        Pos2::new(nc.x + 5.5, nc.y + 5.0),
+                    ),
+                    0.0,
+                    n_col,
+                );
+                if has_sheets && next_resp.clicked() && n_segs > 0 {
+                    let next_i = (active_idx + 1).min(n_segs.saturating_sub(1));
+                    let sum_before: f32 = weights.iter().take(next_i).map(|(w, _)| *w).sum();
+                    cix.sim_t = (sum_before / total_w).clamp(0.0, 1.0);
+                    cix.sim_playing = false;
+                }
+
+                // 4) Reset na początek [|◀]
+                let (rst_r, rst_resp) =
+                    ui.allocate_exact_size(Vec2::splat(btn_sz), Sense::click());
+                let rst_resp = rst_resp.on_hover_text("Cofnij symulację na początek");
+                let rst_resp = if has_sheets {
+                    rst_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                } else {
+                    rst_resp
+                };
+                let rp = ui.painter();
+                rp.rect_filled(
+                    rst_r,
+                    0.0,
+                    if has_sheets && rst_resp.hovered() { BG_3 } else { BG_2 },
+                );
+                rp.rect_stroke(rst_r, 0.0_f32, Stroke::new(1.0_f32, LINE_2), StrokeKind::Inside);
+                let rc = rst_r.center();
+                let r_col = if !has_sheets { TX_3 } else if rst_resp.hovered() { Color32::WHITE } else { TX_2 };
+                rp.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(rc.x - 5.5, rc.y - 5.0),
+                        Pos2::new(rc.x - 3.5, rc.y + 5.0),
+                    ),
+                    0.0,
+                    r_col,
+                );
+                rp.add(Shape::convex_polygon(
+                    vec![
+                        Pos2::new(rc.x - 2.0, rc.y),
+                        Pos2::new(rc.x + 5.5, rc.y - 5.0),
+                        Pos2::new(rc.x + 5.5, rc.y + 5.0),
+                    ],
+                    r_col,
+                    Stroke::NONE,
+                ));
+                if has_sheets && rst_resp.clicked() {
+                    cix.sim_t = 0.0;
+                    cix.sim_playing = false;
+                }
+
+                // Wylicz dokładnie szerokość zarezerwowaną po prawej: czas + [1×|2×|4×] + sep + Eksport + Start rozkroju
+                let time_w = 88.0_f32;
+                let spd_btn_w = 34.0_f32;
+                let spd_w = spd_btn_w * 3.0;
+                let exp_w = 152.0_f32;
+                let start_w = 142.0_f32;
+                let right_reserve = time_w + spd_w + 1.0 + exp_w + start_w + 6.0 * 6.0;
+                let bar_w = (ui.available_width() - right_reserve).max(120.0);
+
+                // 5) Oś czasu — Wariant C
+                let (wrap_r, scrub_resp) = ui.allocate_exact_size(
+                    Vec2::new(bar_w, H_BAR_CTRL),
+                    Sense::click_and_drag(),
+                );
+                let scrub_resp = if has_sheets {
+                    scrub_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                } else {
+                    scrub_resp
+                };
+                if has_sheets && (scrub_resp.clicked() || scrub_resp.dragged()) {
+                    if let Some(pos) = scrub_resp.interact_pointer_pos() {
+                        cix.sim_t = ((pos.x - wrap_r.left()) / wrap_r.width().max(1.0))
+                            .clamp(0.0, 1.0);
+                        if scrub_resp.dragged() {
+                            cix.sim_playing = false;
                         }
                     }
                 }
+                if scrub_resp.hovered() {
+                    ui_kit::set_hint(
+                        &ctx,
+                        "Kliknij lub przeciągnij oś czasu (szerokość bloku = czas cięcia elementu)",
+                    );
+                }
 
-                // 2. Eksport CIX (zamiast Eksport DXF)
-                let mut export_active_only = false;
-                let exp_resp = split_button(
-                    ui,
-                    "cix_export_split",
-                    BtnSpec::new("cix_export_main", "Eksport CIX")
-                        .icon(Icon::Export)
-                        .variant(BtnVariant::Primary)
-                        .height(H_BAR_CTRL)
-                        .min_width(124.0)
-                        .enabled(has_sheets)
-                        .disabled_reason("Najpierw ułóż arkusze w trybie Układanie")
-                        .hint("Zapisz pliki Biesse .CIX dla wszystkich ułożonych płyt"),
-                    has_sheets,
-                    |m| {
-                        if m.item(
-                            Some(Icon::Sheet),
-                            "Zapisz tylko aktywną płytę (.cix)",
-                            "",
-                            active_sheet.is_some(),
-                        ) {
-                            export_active_only = true;
-                        }
-                    },
+                let p = ui.painter();
+                let pct_int = (cix.sim_t.clamp(0.0, 1.0) * 100.0).round() as i32;
+                let cur_label = if n_segs == 0 {
+                    "0 / 0".to_string()
+                } else {
+                    format!("{} / {} · {}", active_idx + 1, n_segs, weights[active_idx].1)
+                };
+                let max_lbl_w = (wrap_r.width() - 40.0).max(40.0);
+                let mut lbl_job = egui::text::LayoutJob::simple_singleline(
+                    cur_label,
+                    FontId::monospace(10.5_f32),
+                    TX_2,
                 );
-                if exp_resp.clicked() {
-                    if result.is_some_and(|r| !r.sheets.is_empty()) {
-                        *cix_export_req = Some(None);
+                lbl_job.wrap = egui::text::TextWrapping {
+                    max_width: max_lbl_w,
+                    max_rows: 1,
+                    break_anywhere: false,
+                    overflow_character: Some('…'),
+                };
+                let lbl_g = p.layout_job(lbl_job);
+                p.galley(Pos2::new(wrap_r.left(), wrap_r.top() + 2.0), lbl_g, TX_2);
+                p.text(
+                    Pos2::new(wrap_r.right(), wrap_r.top() + 2.0),
+                    Align2::RIGHT_TOP,
+                    format!("{pct_int}%"),
+                    FontId::monospace(10.5_f32),
+                    if has_sheets { ACC_2 } else { TX_3 },
+                );
+
+                let track_r = Rect::from_min_max(
+                    Pos2::new(wrap_r.left(), wrap_r.bottom() - 12.0),
+                    Pos2::new(wrap_r.right(), wrap_r.bottom() - 2.0),
+                );
+                p.rect_filled(track_r, 0.0_f32, BG_0);
+                p.rect_stroke(track_r, 0.0_f32, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
+
+                if n_segs > 0 {
+                    let inner_r = track_r.shrink(1.0);
+                    let mut cur_x = inner_r.left();
+                    let green_done = Color32::from_rgb(34, 197, 94);
+                    for (i, (w, _)) in weights.iter().enumerate() {
+                        let seg_w = inner_r.width() * (*w / total_w);
+                        let x1 = if i + 1 == n_segs {
+                            inner_r.right()
+                        } else {
+                            cur_x + seg_w
+                        };
+                        let seg_r = Rect::from_min_max(
+                            Pos2::new(cur_x, inner_r.top()),
+                            Pos2::new((x1 - 1.0).max(cur_x + 0.5), inner_r.bottom()),
+                        );
+                        if i < active_idx || cix.sim_t >= 0.999 {
+                            p.rect_filled(seg_r, 0.0_f32, green_done);
+                        } else if i == active_idx {
+                            p.rect_filled(seg_r, 0.0_f32, BG_3);
+                            let fw = seg_r.width() * active_frac;
+                            if fw > 0.0 {
+                                p.rect_filled(
+                                    Rect::from_min_size(
+                                        seg_r.left_top(),
+                                        Vec2::new(fw, seg_r.height()),
+                                    ),
+                                    0.0_f32,
+                                    ACC_2,
+                                );
+                            }
+                        } else {
+                            p.rect_filled(seg_r, 0.0_f32, Color32::from_rgb(22, 26, 32));
+                        }
+                        cur_x = x1;
                     }
-                } else if export_active_only {
-                    if result.is_some_and(|r| !r.sheets.is_empty()) {
-                        *cix_export_req = Some(Some(active_sheet_idx));
+                }
+
+                // 6) Czas symulacji
+                ui.add_sized(
+                    [time_w, H_BAR_CTRL],
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "{} / {}",
+                            fmt_mm_ss(cur_secs),
+                            fmt_mm_ss(est_total_secs)
+                        ))
+                        .font(FontId::monospace(FS_SM))
+                        .color(TX_2),
+                    ),
+                );
+
+                // 7) Mnożnik prędkości [1× | 2× | 4×] — bezpośrednio z makiety (.spd), bez zagnieżdżonego horizontal()
+                let spd_idx: usize = if cix.sim_speed <= 1.5 {
+                    0
+                } else if cix.sim_speed <= 3.0 {
+                    1
+                } else {
+                    2
+                };
+                let (spd_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(spd_w, H_BAR_CTRL), Sense::hover());
+                let spd_labels = ["1×", "2×", "4×"];
+                let spd_vals = [1.0_f32, 2.0_f32, 4.0_f32];
+                let spd_id = ui.make_persistent_id("cix_sim_speed_spd");
+                let mut spd_rects = [Rect::NOTHING; 3];
+                let mut spd_hov = [false; 3];
+                for i in 0..3 {
+                    let x0 = spd_rect.left() + i as f32 * spd_btn_w;
+                    let x1 = if i == 2 { spd_rect.right() } else { x0 + spd_btn_w };
+                    let r = Rect::from_min_max(
+                        Pos2::new(x0, spd_rect.top()),
+                        Pos2::new(x1, spd_rect.bottom()),
+                    );
+                    spd_rects[i] = r;
+                    let resp = ui
+                        .interact(r, spd_id.with(i), Sense::click())
+                        .on_hover_text(format!("Prędkość symulacji {}", spd_labels[i]))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    spd_hov[i] = resp.hovered();
+                    if resp.clicked() {
+                        cix.sim_speed = spd_vals[i];
                     }
+                }
+                let sp = ui.painter();
+                // Najpierw nieaktywne segmenty, na końcu aktywny (aby jego ramka była na wierzchu jak margin-left:-1px)
+                for i in (0..3).filter(|&i| i != spd_idx) {
+                    let r = spd_rects[i];
+                    let bg = if spd_hov[i] { BG_3 } else { BG_2 };
+                    let fg = if spd_hov[i] { TX } else { TX_2 };
+                    sp.rect_filled(r, 0.0_f32, bg);
+                    sp.rect_stroke(r, 0.0_f32, Stroke::new(1.0_f32, LINE_2), StrokeKind::Inside);
+                    sp.text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        spd_labels[i],
+                        FontId::proportional(12.0_f32),
+                        fg,
+                    );
+                }
+                {
+                    let r = spd_rects[spd_idx];
+                    sp.rect_filled(r, 0.0_f32, BG_PRI);
+                    sp.rect_stroke(
+                        r,
+                        0.0_f32,
+                        Stroke::new(1.0_f32, PRI_BORDER),
+                        StrokeKind::Inside,
+                    );
+                    sp.text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        spd_labels[spd_idx],
+                        FontId::proportional(12.0_f32),
+                        Color32::WHITE,
+                    );
                 }
 
                 // Separator pionowy
                 let (sep_r, _) = ui.allocate_exact_size(Vec2::new(1.0, 22.0), Sense::hover());
                 ui.painter().rect_filled(sep_r, 0.0, LINE_2);
 
-                // 3. Lewa strona: Oś czasu symulacji
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                // 8) Eksport CIX + Start rozkroju po prawej
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    let play_ico = if cix.sim_playing { Icon::Pause } else { Icon::Play };
-                    if icon_btn(
+                    if btn(
                         ui,
-                        "cix_sim_play_btn",
-                        play_ico,
-                        H_BAR_CTRL,
-                        cix.sim_playing,
-                        has_sheets,
-                        Some("Odtwórz / zatrzymaj symulację rozkroju (Spacja)"),
+                        BtnSpec::new("cix_start_ils_btn", "Start rozkroju")
+                            .icon(Icon::Play)
+                            .variant(BtnVariant::Success)
+                            .height(H_BAR_CTRL)
+                            .min_width(start_w)
+                            .enabled(has_sheets)
+                            .disabled_reason("Najpierw ułóż arkusze w trybie Układanie")
+                            .hint("Uruchom optymalizację kolejności cięcia i wejść ILS dla płyt"),
                     )
                     .clicked()
                     {
-                        if cix.sim_t >= 0.999 {
+                        if let Some(res) = result {
+                            cix.recompute_all_sheets(res, inputs, cfg);
                             cix.sim_t = 0.0;
-                        }
-                        cix.sim_playing = !cix.sim_playing;
-                    }
-
-                    if icon_btn(
-                        ui,
-                        "cix_sim_rst_btn",
-                        Icon::Reset,
-                        H_BAR_CTRL,
-                        false,
-                        has_sheets,
-                        Some("Cofnij symulację na początek"),
-                    )
-                    .clicked()
-                    {
-                        cix.sim_t = 0.0;
-                        cix.sim_playing = false;
-                    }
-
-                    let mut spd_idx = if cix.sim_speed <= 1.5 {
-                        0
-                    } else if cix.sim_speed <= 3.0 {
-                        1
-                    } else {
-                        2
-                    };
-                    if segmented(
-                        ui,
-                        "cix_sim_speed",
-                        &[(None, "1×"), (None, "2×"), (None, "4×")],
-                        &mut spd_idx,
-                        H_BAR_CTRL,
-                        None,
-                    ) {
-                        cix.sim_speed = match spd_idx {
-                            0 => 1.0,
-                            1 => 2.0,
-                            _ => 4.0,
-                        };
-                    }
-
-                    // Etykieta postępu k/N
-                    let step_cur = if n_parts == 0 {
-                        0
-                    } else {
-                        ((cix.sim_t * n_parts as f32).ceil() as usize).min(n_parts)
-                    };
-                    ui.label(
-                        egui::RichText::new(format!("{step_cur}/{n_parts}"))
-                            .font(FontId::monospace(FS_SM))
-                            .color(TX_2),
-                    );
-
-                    // Suwak osi czasu rozciągnięty na wolną szerokość
-                    let slider_w = (ui.available_width() - 8.0).max(80.0);
-                    ui.scope(|ui| {
-                        ui.spacing_mut().slider_width = slider_w;
-                        let resp = ui.add_enabled(
-                            has_sheets,
-                            egui::Slider::new(&mut cix.sim_t, 0.0..=1.0)
-                                .show_value(false)
-                                .trailing_fill(true),
-                        );
-                        if resp.dragged() {
                             cix.sim_playing = false;
+                            if let Some(p) = cix.plans.get(&active_sheet_idx) {
+                                *status_msg = Some(format!(
+                                    "Rozkrój ILS ({}): koszt {:.1} → {:.1}, jazda {:.1} m ({:.0} ms)",
+                                    p.winning_start_name,
+                                    p.start_cost,
+                                    p.cost.total,
+                                    p.cost.total_travel_mm / 1000.0,
+                                    p.compute_ms
+                                ));
+                            }
                         }
-                        if resp.hovered() {
-                            ui_kit::set_hint(
-                                &ctx,
-                                "Przeciągnij oś czasu, aby przejrzeć kolejność cięcia i stan płyty",
-                            );
+                    }
+
+                    let mut export_active_only = false;
+                    let exp_resp = split_button(
+                        ui,
+                        "cix_export_split",
+                        BtnSpec::new("cix_export_main", "Eksport CIX")
+                            .icon(Icon::Export)
+                            .variant(BtnVariant::Primary)
+                            .height(H_BAR_CTRL)
+                            .min_width(124.0)
+                            .enabled(has_sheets)
+                            .disabled_reason("Najpierw ułóż arkusze w trybie Układanie")
+                            .hint("Zapisz pliki Biesse .CIX dla wszystkich ułożonych płyt"),
+                        has_sheets,
+                        |m| {
+                            if m.item(
+                                Some(Icon::Sheet),
+                                "Zapisz tylko aktywną płytę (.cix)",
+                                "",
+                                active_sheet.is_some(),
+                            ) {
+                                export_active_only = true;
+                            }
+                        },
+                    );
+                    if exp_resp.clicked() {
+                        if result.is_some_and(|r| !r.sheets.is_empty()) {
+                            *cix_export_req = Some(None);
                         }
-                    });
+                    } else if export_active_only {
+                        if result.is_some_and(|r| !r.sheets.is_empty()) {
+                            *cix_export_req = Some(Some(active_sheet_idx));
+                        }
+                    }
                 });
             });
         })

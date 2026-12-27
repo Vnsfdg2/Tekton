@@ -519,6 +519,13 @@ impl NanxingStudioApp {
                 collapsed_csv_groups: self.collapsed_csv_groups.iter().cloned().collect(),
                 active_sheet_idx: self.nesting.active_sheet_idx,
                 edge_waste_pct_by_pair: self.edge_waste_pct_by_pair.clone(),
+                nest_group_mode: match self.nesting.group_mode {
+                    crate::nesting_ui::NestGroupMode::Thickness
+                    | crate::nesting_ui::NestGroupMode::Dimensions => "thickness",
+                    crate::nesting_ui::NestGroupMode::ThicknessMaterial => "thickness_material",
+                    crate::nesting_ui::NestGroupMode::None => "none",
+                }
+                .to_string(),
             },
         }
     }
@@ -659,6 +666,11 @@ impl NanxingStudioApp {
         self.parts_strip_length_mm = project.ui.parts_strip_length_mm.max(20.0);
         self.collapsed_csv_groups = project.ui.collapsed_csv_groups.into_iter().collect();
         self.edge_waste_pct_by_pair = project.ui.edge_waste_pct_by_pair;
+        self.nesting.group_mode = match project.ui.nest_group_mode.as_str() {
+            "thickness_material" => crate::nesting_ui::NestGroupMode::ThicknessMaterial,
+            "none" => crate::nesting_ui::NestGroupMode::None,
+            _ => crate::nesting_ui::NestGroupMode::Thickness,
+        };
 
         let target_stage = match project.ui.stage_id.as_str() {
             "DrillScx" => AppStage::DrillScx,
@@ -3046,6 +3058,48 @@ impl NanxingStudioApp {
                 let bar_rect = ui.max_rect();
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0_f32;
+
+                    // ── 0. Wektorowe logo Tekton (reference/tekton.svg, viewBox -15.74 -9 54 54) ──
+                    {
+                        let (logo_r, _) =
+                            ui.allocate_exact_size(Vec2::new(22.0, 22.0), egui::Sense::hover());
+                        let p = ui.painter();
+                        let map = |x: f32, y: f32| -> egui::Pos2 {
+                            egui::pos2(
+                                logo_r.left() + (x + 15.74) / 54.0 * logo_r.width(),
+                                logo_r.top() + (y + 9.0) / 54.0 * logo_r.height(),
+                            )
+                        };
+                        let polys: &[(&[(f32, f32)], Color32)] = &[
+                            (
+                                &[(2.6, 12.5), (12.99, 18.5), (12.99, 39.5), (5.2, 44.0), (2.6, 42.5)],
+                                Color32::from_rgb(0xCF, 0x65, 0x0C),
+                            ),
+                            (
+                                &[(12.99, 18.5), (19.92, 14.5), (19.92, 35.5), (12.99, 39.5)],
+                                Color32::from_rgb(0x86, 0x37, 0x06),
+                            ),
+                            (
+                                &[(0.0, -8.0), (34.64, 12.0), (22.52, 19.0), (-12.12, -1.0)],
+                                Color32::from_rgb(0xFF, 0x9A, 0x2E),
+                            ),
+                            (
+                                &[(-12.12, -1.0), (22.52, 19.0), (22.52, 27.0), (-12.12, 7.0)],
+                                Color32::from_rgb(0xE8, 0x77, 0x16),
+                            ),
+                            (
+                                &[(22.52, 19.0), (34.64, 12.0), (34.64, 20.0), (22.52, 27.0)],
+                                Color32::from_rgb(0x9C, 0x42, 0x0A),
+                            ),
+                        ];
+                        for (pts, col) in polys {
+                            p.add(egui::Shape::convex_polygon(
+                                pts.iter().map(|&(x, y)| map(x, y)).collect(),
+                                *col,
+                                Stroke::NONE,
+                            ));
+                        }
+                    }
 
                     // ── 1. Burger ☰ (kaskadowe menu główne) ──
                     let burger_pop_id = ui.make_persistent_id("tb_burger_menu");

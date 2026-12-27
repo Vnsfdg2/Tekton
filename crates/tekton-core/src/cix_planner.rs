@@ -234,6 +234,10 @@ struct EvalPart {
     touches_sheet_edge: bool,
     /// Największy bezpośredni sąsiad pełniący rolę lokalnej kotwicy (dla `Small` i `Plinth`) — R3/R8/R9.
     local_anchor: Option<usize>,
+    /// Indeks rodzica w `parts`, jeśli formatka leży w otworze przelotowym innej formatki (R12).
+    parent_idx: Option<usize>,
+    /// Czy formatka jest ramą posiadającą co najmniej jedną formatkę w swoim otworze (R12).
+    has_children: bool,
 }
 
 /// Prosty deterministyczny generator liczb pseudolosowych (SplitMix64).
@@ -373,7 +377,27 @@ fn build_eval_parts(
             neighbors: Vec::new(),
             touches_sheet_edge: false,
             local_anchor: None,
+            parent_idx: None,
+            has_children: false,
         });
+    }
+
+    // R12: Rozwiąż relacje rodzic-dziecko (formatka w otworze ramy)
+    let mut key_to_eval_idx: HashMap<(u64, usize), usize> = HashMap::with_capacity(out.len());
+    for (ei, ep) in out.iter().enumerate() {
+        let inst = &sheet.placed[ep.inst_idx];
+        key_to_eval_idx.insert((inst.part_id, inst.copy_index), ei);
+    }
+    for ei in 0..out.len() {
+        let inst = &sheet.placed[out[ei].inst_idx];
+        if let Some(pk) = inst.parent_part {
+            if let Some(&p_ei) = key_to_eval_idx.get(&pk) {
+                if p_ei != ei {
+                    out[ei].parent_idx = Some(p_ei);
+                    out[p_ei].has_children = true;
+                }
+            }
+        }
     }
 
     // Wyznacz sąsiadów, kontakt z brzegiem płyty (R5) oraz lokalną kotwicę dla małych elementów (R3/R8/R9)
@@ -808,13 +832,72 @@ fn evaluate_order(
         }
 
         // R5: Zakaz dziurawienia środka płyty (Peel-from-Outside)
-        // Jeśli formatka nie dotyka brzegu płyty i ŻADEN jej sąsiad nie został jeszcze wycięty -> duża kara!
-        if !part.touches_sheet_edge && !part.neighbors.iter().any(|&nb| cut_mask[nb]) {
+        // Wyjątek R12: formatka w otworze ramy ma być wycięta jako PIERWSZA, więc pomijamy karę R5!
+        if part.parent_idx.is_none()
+            && !part.touches_sheet_edge
+            && !part.neighbors.iter().any(|&nb| cut_mask[nb])
+        {
             pen += 75.0 * cfg.w_support;
         }
 
-        // R3 & R8: Dynamiczne uwalnianie kotwic + twardy priorytet lokalnej kotwicy małego elementu
+        // R12: Elementy w otworach jako PIERWSZE + kotwice ramy z dwóch stron jeszcze przed jej rozcięciem
         let mut anch = 0.0;
+        if part.parent_idx.is_some() && n > 1 {
+            // Im później wycinane dziecko z otworu, tym większa kara (największy priorytet na początku sekwencji)
+            pen += 220.0 * (k as f64 / (n - 1) as f64) * cfg.w_support;
+        }
+        if part.has_children {
+            // 1) Twardy zakaz rozcinania ramy, dopóki w jej otworze są niewycięte dzieci
+            let uncut_children = parts
+                .iter()
+                .enumerate()
+                .filter(|(j, q)| !cut_mask[*j] && q.parent_idx == Some(idx))
+                .count();
+            if uncut_children > 0 {
+                anch += 5000.0 * uncut_children as f64 * cfg.w_support;
+            }
+            // 2) Premia za kotwice ramy z dwóch stron (L/R/B/T):
+            //    2 przeciwległe strony podparte = 0 kary (najwyższy wynik),
+            //    2 sąsiednie = mała kara, 1 strona = duża kara, 0 stron = krytyczna kara
+            let mut side_ok = [false; 4]; // [lewa, prawa, dół, góra]
+            let cnt = &part.ccw_contour;
+            let cn = cnt.len();
+            for e in &sup {
+                if e.support < 0.6 || e.edge_idx >= cn {
+                    continue;
+                }
+                let p0 = cnt[e.edge_idx];
+                let p1 = cnt[(e.edge_idx + 1) % cn];
+                let dx = p1[0] - p0[0];
+                let dy = p1[1] - p0[1];
+                let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+                // Normalna zewnętrzna dla krawędzi CCW: (dy, -dx)
+                let nx = dy / len;
+                let ny = -dx / len;
+                if nx < -0.5 {
+                    side_ok[0] = true;
+                } else if nx > 0.5 {
+                    side_ok[1] = true;
+                } else if ny < -0.5 {
+                    side_ok[2] = true;
+                } else if ny > 0.5 {
+                    side_ok[3] = true;
+                }
+            }
+            let supported_sides = side_ok.iter().filter(|&&b| b).count();
+            let has_opposite_pair = (side_ok[0] && side_ok[1]) || (side_ok[2] && side_ok[3]);
+            if has_opposite_pair {
+                // pełne kotwiczenie z dwóch przeciwległych stron — maksymalna premia (0 kary)
+            } else if supported_sides >= 2 {
+                anch += 60.0 * cfg.w_anchor;
+            } else if supported_sides == 1 {
+                anch += 220.0 * cfg.w_anchor;
+            } else {
+                anch += 480.0 * cfg.w_anchor;
+            }
+        }
+
+        // R3 & R8: Dynamiczne uwalnianie kotwic + twardy priorytet lokalnej kotwicy małego elementu
         // 1) Twarda kara, jeśli wycinamy formatkę będącą lokalną kotwicą jakiegoś wciąż niewyciętego Small
         let blocks_uncut_small = part
             .neighbors
@@ -1629,6 +1712,7 @@ mod tests {
             area_mm2: w * h,
             paired_slant: false,
             inside_frame: false,
+            parent_part: None,
             frozen: false,
         }
     }

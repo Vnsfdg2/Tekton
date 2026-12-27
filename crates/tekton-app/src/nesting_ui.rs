@@ -37,7 +37,8 @@ use tekton_core::nesting::{
     DetectedRemnant, FrozenPlacement, GroupStockMode, ManualDragCollider, MaterialSheetRule,
     NestConfig, NestEngineMode, NestInputPart, NestResult, NestRotationMode, NestedSheet,
     detect_sheet_remnants_single, effective_step_material, export_nested_sheet_dxf,
-    point_in_polygon, repack_single_sheet_with_progress, run_nesting_with_stock_and_frozen,
+    point_in_polygon, recompute_sheet_frame_parents, repack_single_sheet_with_progress,
+    rotate_instance_children, run_nesting_with_stock_and_frozen, translate_instance_children,
 };
 use tekton_core::stock_sheets::{
     StockSheetEntry, StockSheetKind, ensure_default_full_sheets, load_stock_sheets,
@@ -57,7 +58,7 @@ use crate::theme::*;
 use crate::ui_kit::{
     self, BtnSpec, BtnVariant, Icon, ToastKind, btn, draw_icon, icon_btn,
     icon_widget, lerp_color, num_field_f64, segmented, show_context_menu, show_modal_dlg,
-    show_popover, split_button, split_button_down, switch, tri_checkbox,
+    show_popover, split_button, switch,
 };
 
 const STEP_PART_ID_BASE: u64 = 10_000;
@@ -205,7 +206,7 @@ struct SheetDndPayload {
 fn draw_stock_kind_badge(ui: &mut egui::Ui, kind: StockSheetKind) {
     let (txt, accent_col) = match kind {
         StockSheetKind::Full => ("PEŁNA", ACC_2),
-        StockSheetKind::Remnant => ("RESZT.", WARN),
+        StockSheetKind::Remnant => ("RESZT.", Color32::from_rgb(234, 179, 8)),
     };
     let size = Vec2::new(40.0, 16.0);
     let (r, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -2004,7 +2005,8 @@ impl NestingUiState {
                 ui.horizontal_centered(|ui| {
                     ui.label(
                         RichText::new("NESTING 2D")
-                            .size(FS_SM)
+                            .monospace()
+                            .size(11.5_f32)
                             .strong()
                             .color(ACC_2),
                     );
@@ -2069,6 +2071,19 @@ impl NestingUiState {
                 self.collapsed_mat_groups.clear();
             }
             m.separator();
+            m.header_label("FORMATKI RĘCZNE");
+            if m.item(Some(Icon::Plus), "Tabela formatek ręcznych…", "", true) {
+                self.open_rect_table_dialog();
+            }
+            if m.item(Some(Icon::Csv), "Import formatek z CSV…", "", true) {
+                let csv_dir = if !cfg.default_csv_dir.trim().is_empty() {
+                    &cfg.default_csv_dir
+                } else {
+                    &cfg.default_open_dir
+                };
+                status_msg = self.import_manual_rects_from_csv_dialog(csv_dir, cfg);
+            }
+            m.separator();
             if m.danger_item(
                 Some(Icon::Trash),
                 "Wyczyść zewnętrzne DXF",
@@ -2101,7 +2116,7 @@ impl NestingUiState {
 
         let parts_lbl = format!("Formatki {total_positions}");
         let sheets_lbl = format!("Płyty {sheet_cnt}");
-        let stock_lbl = format!("Arkusze {avail_stock_cnt}");
+        let stock_lbl = format!("Materiał {avail_stock_cnt}");
 
         for (t_rect, t_id, t_lbl, t_val, warn_pulse) in [
             (rect_parts, "nest_tab_parts", parts_lbl.as_str(), NestLeftTab::Parts, false),
@@ -2149,385 +2164,197 @@ impl NestingUiState {
             Stroke::new(2.2_f32, ul_col),
         );
 
-        // ── PAS 3: Pasek narzędzi i wyszukiwania — ZAWSZE stała wysokość 34 px ──
-        let mut add_rect_btn_rect = Rect::NOTHING;
-        Frame::NONE
-            .fill(BG_1)
-            .stroke(Stroke::new(1.0_f32, LINE))
-            .inner_margin(Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                ui.set_width((left_w - 16.0_f32).max(80.0_f32));
-                ui.set_height(26.0_f32);
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0_f32;
-                    match self.left_tab {
-                        NestLeftTab::Parts => {
-                            let mut open_step_files = false;
-                            let mut open_step_dir = false;
-                            let step_r = split_button_down(
-                                ui,
-                                "nest_add_step_split",
-                                BtnSpec::new("nest_add_step_b", "+ STEP")
-                                    .height(25.0)
-                                    .hint("Wczytaj pliki lub folder STEP 3D"),
-                                true,
-                                188.0,
-                                |m| {
-                                    if m.item(Some(Icon::Folder), "Folder STEP…", "Ctrl+O", true) {
-                                        open_step_dir = true;
-                                    }
-                                    if m.item(Some(Icon::File), "Pliki STEP…", "", true) {
-                                        open_step_files = true;
-                                    }
-                                },
-                            );
-                            if step_r.clicked() {
-                                open_step_files = true;
-                            }
-                            if open_step_files {
-                                if let Some(msg) = load_step_into_vec_dialog(step_panels, cfg, false) {
-                                    status_msg = Some(msg);
-                                }
-                            } else if open_step_dir {
-                                if let Some(msg) = load_step_into_vec_dialog(step_panels, cfg, true) {
-                                    status_msg = Some(msg);
-                                }
-                            }
-
-                            let mut open_dxf_files = false;
-                            let mut open_dxf_dir = false;
-                            let dxf_r = split_button_down(
-                                ui,
-                                "nest_add_dxf_split",
-                                BtnSpec::primary("nest_add_dxf_b", "+ DXF")
-                                    .height(25.0)
-                                    .hint("Wczytaj pliki lub folder 2D DXF"),
-                                true,
-                                188.0,
-                                |m| {
-                                    if m.item(Some(Icon::File), "Pliki DXF…", "", true) {
-                                        open_dxf_files = true;
-                                    }
-                                    if m.item(Some(Icon::Folder), "Folder DXF…", "", true) {
-                                        open_dxf_dir = true;
-                                    }
-                                },
-                            );
-                            if dxf_r.clicked() {
-                                open_dxf_files = true;
-                            }
-                            if open_dxf_files {
-                                status_msg = self.open_dxf_files_dialog(&cfg.default_open_dir);
-                            } else if open_dxf_dir {
-                                status_msg = self.open_dxf_folder_dialog(&cfg.default_open_dir);
-                            }
-
-                            let mut open_rect_table = false;
-                            let mut import_rect_csv = false;
-                            let tbl_r = split_button_down(
-                                ui,
-                                "nest_add_rect_split",
-                                BtnSpec::new("nest_add_rect_table_btn", "+ Tabela")
-                                    .height(25.0)
-                                    .active(self.rect_table_dlg.open)
-                                    .hint("Wpisz prostokątne formatki w tabelce · ▾: wczytaj formatki bezpośrednio z CSV"),
-                                true,
-                                188.0,
-                                |m| {
-                                    if m.item(Some(Icon::Plus), "Wpisz ręcznie…", "", true) {
-                                        open_rect_table = true;
-                                    }
-                                    if m.item(Some(Icon::Csv), "Import z CSV…", "", true) {
-                                        import_rect_csv = true;
-                                    }
-                                },
-                            );
-                            if tbl_r.clicked() {
-                                open_rect_table = true;
-                            }
-                            if open_rect_table {
-                                self.open_rect_table_dialog();
-                            } else if import_rect_csv {
-                                let csv_dir = if !cfg.default_csv_dir.trim().is_empty() {
-                                    &cfg.default_csv_dir
-                                } else {
-                                    &cfg.default_open_dir
-                                };
-                                status_msg = self.import_manual_rects_from_csv_dialog(csv_dir, cfg);
-                            }
-
-                            if !search_query.trim().is_empty() {
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(format!("Filtr: {}", search_query.trim()))
-                                            .monospace()
-                                            .size(FS_XS)
-                                            .color(ACC_2),
-                                    );
-                                });
-                            }
-                        }
-                        NestLeftTab::Sheets => {
-                            let info = if search_query.trim().is_empty() {
-                                "Kliknij płytę, aby ją otworzyć · PPM: opcje".to_string()
-                            } else {
-                                format!("Filtr: {}", search_query.trim())
-                            };
-                            ui.label(
-                                RichText::new(info)
-                                    .size(FS_SM)
-                                    .color(if search_query.trim().is_empty() { TX_3 } else { ACC_2 }),
-                            );
-                        }
-                        NestLeftTab::StockSheets => {
-                            let r_btn = btn(
-                                ui,
-                                BtnSpec::primary("nest_stock_add_rect", "+ Prostokąt")
-                                    .height(25.0)
-                                    .active(self.add_rect_open)
-                                    .hint("Dodaj prostokątny arkusz / resztkę w popoverze"),
-                            );
-                            add_rect_btn_rect = r_btn.rect;
-                            if r_btn.clicked() {
-                                if !self.add_rect_open {
-                                    self.new_rect_name = next_remnant_code(&self.stock_sheets, &[]);
-                                }
-                                self.add_rect_open = !self.add_rect_open;
-                            }
-
-                            if btn(
-                                ui,
-                                BtnSpec::new("nest_stock_add_dxf", "+ DXF")
-                                    .height(25.0)
-                                    .hint("Zaimportuj kształtowy arkusz / resztkę z pliku .dxf"),
-                            )
-                            .clicked()
-                            {
-                                status_msg = self.open_stock_dxf_files_dialog(&cfg.default_open_dir);
-                            }
-                        }
-                    }
-                });
-            });
-
-        // Popover `+ Prostokąt` (zakotwiczony przy przycisku — nie przesuwa listy!)
-        let mut save_new_rect = false;
-        show_popover(
-            &ctx,
-            "nest_add_rect_popover",
-            &mut self.add_rect_open,
-            add_rect_btn_rect,
-            246.0,
-            false,
-            |ui| {
-                ui.label(RichText::new("NOWY ARKUSZ PROSTOKĄTNY").size(FS_XS).strong().color(ACC_2));
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Typ:").size(FS_SM).color(TX_2));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mut k_idx: usize = match self.new_rect_kind {
-                            StockSheetKind::Full => 0,
-                            StockSheetKind::Remnant => 1,
-                        };
-                        if segmented(
-                            ui,
-                            "new_rect_kind_seg",
-                            &[(None, "Pełna"), (None, "Resztka")],
-                            &mut k_idx,
-                            22.0,
-                            None,
-                        ) {
-                            self.new_rect_kind = if k_idx == 0 {
-                                StockSheetKind::Full
-                            } else {
-                                StockSheetKind::Remnant
-                            };
-                        }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Kod / nazwa:").size(FS_SM).color(TX_2));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.new_rect_name)
-                            .desired_width(ui.available_width())
-                            .font(FontId::monospace(FS_MD))
-                            .hint_text("np. R01"),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Długość X:").size(FS_SM).color(TX_2));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        num_field_f64(
-                            ui,
-                            "new_rect_l_nf",
-                            &mut self.new_rect_len,
-                            100.0..=6000.0,
-                            10.0,
-                            0,
-                            "mm",
-                            None,
-                            96.0,
-                            24.0,
-                            true,
+        // ── PAS 3: Aktywny filtr wyszukiwania (gdy wpisano zapytanie) ──
+        let show_pas3 = !search_query.trim().is_empty();
+        if show_pas3 {
+            Frame::NONE
+                .fill(BG_1)
+                .stroke(Stroke::new(1.0_f32, LINE))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.set_width((left_w - 16.0_f32).max(80.0_f32));
+                    ui.set_height(18.0_f32);
+                    ui.horizontal_centered(|ui| {
+                        ui.label(
+                            RichText::new(format!("Filtr: {}", search_query.trim()))
+                                .monospace()
+                                .size(FS_XS)
+                                .color(ACC_2),
                         );
                     });
                 });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Szerokość Y:").size(FS_SM).color(TX_2));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        num_field_f64(
-                            ui,
-                            "new_rect_w_nf",
-                            &mut self.new_rect_wid,
-                            100.0..=6000.0,
-                            10.0,
-                            0,
-                            "mm",
-                            None,
-                            96.0,
-                            24.0,
-                            true,
-                        );
-                    });
-                });
-                ui.add_space(4.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if btn(
-                        ui,
-                        BtnSpec::primary("save_new_rect_ok", "Zapisz arkusz")
-                            .icon(Icon::Check)
-                            .height(25.0),
-                    )
-                    .clicked()
-                    {
-                        save_new_rect = true;
-                    }
-                });
-            },
-        );
-        if save_new_rect {
-            let nm = if self.new_rect_name.trim().is_empty() {
-                next_remnant_code(&self.stock_sheets, &[])
-            } else {
-                self.new_rect_name.trim().to_string()
-            };
-            let id = self.next_stock_id;
-            self.next_stock_id += 1;
-            let mut new_entry = StockSheetEntry::new_rectangle(
-                id,
-                nm.clone(),
-                self.new_rect_len,
-                self.new_rect_wid,
-                self.new_rect_kind == StockSheetKind::Remnant,
-            );
-            new_entry.kind = self.new_rect_kind;
-            self.stock_sheets.push(new_entry);
-            self.persist_stock_sheets();
-            self.new_rect_name = next_remnant_code(&self.stock_sheets, &[]);
-            self.add_rect_open = false;
-            let msg = format!(
-                "Dodano arkusz {nm} ({}×{} mm)",
-                format_num(self.new_rect_len),
-                format_num(self.new_rect_wid)
-            );
-            ui_kit::push_toast(&ctx, ToastKind::Success, msg.clone());
-            status_msg = Some(msg);
         }
 
-        // ── PAS 4: Pasek listy — ZAWSZE stała wysokość 28 px ──
-        Frame::NONE
-            .fill(BG_1)
-            .stroke(Stroke::new(1.0_f32, LINE))
-            .inner_margin(Margin::symmetric(10, 4))
-            .show(ui, |ui| {
-                ui.set_width((left_w - 20.0_f32).max(80.0_f32));
-                ui.set_height(20.0_f32);
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    match self.left_tab {
-                        NestLeftTab::Parts => {
-                            let mut g_idx: usize = match self.group_mode {
-                                NestGroupMode::Thickness | NestGroupMode::Dimensions => 0,
-                                NestGroupMode::ThicknessMaterial => 1,
-                                NestGroupMode::None => 2,
-                            };
-                            if segmented(
-                                ui,
-                                "nest_group_mode_seg",
-                                &[
-                                    (None, "Grubość"),
-                                    (None, "Grubość + Mat."),
-                                    (None, "Brak"),
-                                ],
-                                &mut g_idx,
-                                20.0,
-                                Some(ui.available_width()),
-                            ) {
-                                self.group_mode = match g_idx {
-                                    0 => NestGroupMode::Thickness,
-                                    1 => NestGroupMode::ThicknessMaterial,
-                                    _ => NestGroupMode::None,
-                                };
-                                self.collapsed_mat_groups.clear();
-                            }
-                        }
-                        NestLeftTab::Sheets => {
-                            let unp_total: usize = self
-                                .result
-                                .as_ref()
-                                .map(|r| r.unplaced.iter().map(|u| u.quantity).sum())
-                                .unwrap_or(0);
-                            ui.label(
-                                RichText::new(format!("Wyliczone płyty: {sheet_cnt}"))
-                                    .monospace()
-                                    .size(FS_XS)
-                                    .color(TX_3),
-                            );
-                            if unp_total > 0 {
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if btn(
-                                        ui,
-                                        BtnSpec::ghost(
-                                            "nest_unp_jump",
-                                            &format!("Niezmieszczone: {unp_total}"),
-                                        )
-                                        .icon(Icon::Warning)
-                                        .active(self.show_unplaced_tab)
-                                        .height(19.0),
-                                    )
-                                    .clicked()
-                                    {
-                                        self.show_unplaced_tab = !self.show_unplaced_tab;
-                                    }
-                                });
-                            }
-                        }
-                        NestLeftTab::StockSheets => {
-                            let avail_total = self.stock_sheets.iter().filter(|s| !s.used).count();
-                            let sel_avail = self
-                                .stock_sheets
-                                .iter()
-                                .filter(|s| !s.used && s.selected)
-                                .count();
-                            let tri = if avail_total == 0 || sel_avail == 0 {
-                                Some(false)
-                            } else if sel_avail == avail_total {
-                                Some(true)
-                            } else {
-                                None
-                            };
-                            if tri_checkbox(ui, "nest_stock_all_cb", tri, "Użyj dostępnych") && avail_total > 0 {
-                                let turn_on = tri != Some(true);
-                                for s in self.stock_sheets.iter_mut() {
-                                    if !s.used {
-                                        s.selected = turn_on;
-                                    }
-                                }
-                                self.persist_stock_sheets();
-                            }
-                        }
+        // ── PAS 4: Pasek listy — płaskie 3 segmenty na pełną wysokość dla Formatek,
+        //           na Płytach widoczny wyłącznie gdy są niezmieszczone formatki ──
+        match self.left_tab {
+            NestLeftTab::Parts => {
+                // Etykieta GROUP wyśrodkowana nad pełnowysokościowymi przyciskami z poszerzaniem aktywnego (160%) w kolorze Indygo
+                let indigo = Color32::from_rgb(129, 140, 248); // #818cf8
+                let indigo_bg = Color32::from_rgba_unmultiplied(129, 140, 248, 52);
+                let indigo_tx = Color32::from_rgb(224, 231, 255); // #e0e7ff
+
+                let hdr_h = 20.0_f32;
+                let (hdr_r, _) =
+                    ui.allocate_exact_size(Vec2::new(left_w, hdr_h), Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(hdr_r, 0.0_f32, BG_2);
+                p.text(
+                    Pos2::new(hdr_r.center().x, hdr_r.center().y + 1.0_f32),
+                    Align2::CENTER_CENTER,
+                    "GROUP",
+                    FontId::monospace(9.5_f32),
+                    TX_3,
+                );
+                p.line_segment(
+                    [hdr_r.left_bottom(), hdr_r.right_bottom()],
+                    Stroke::new(1.0_f32, LINE),
+                );
+
+                let bar_h = 30.0_f32;
+                let (bar_r, _) =
+                    ui.allocate_exact_size(Vec2::new(left_w, bar_h), Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(bar_r, 0.0_f32, BG_1);
+
+                let modes = [
+                    (NestGroupMode::Thickness, "Grubość"),
+                    (NestGroupMode::ThicknessMaterial, "Grubość + Mat."),
+                    (NestGroupMode::None, "Brak"),
+                ];
+                let cur_idx: usize = match self.group_mode {
+                    NestGroupMode::Thickness | NestGroupMode::Dimensions => 0,
+                    NestGroupMode::ThicknessMaterial => 1,
+                    NestGroupMode::None => 2,
+                };
+                // Animowane wagi szerokości: aktywny 1.6× (160%), nieaktywne 1.0×
+                let weights = [
+                    ctx.animate_value_with_time(
+                        egui::Id::new("nest_grp_w_0"),
+                        if cur_idx == 0 { 1.6_f32 } else { 1.0_f32 },
+                        0.18,
+                    ),
+                    ctx.animate_value_with_time(
+                        egui::Id::new("nest_grp_w_1"),
+                        if cur_idx == 1 { 1.6_f32 } else { 1.0_f32 },
+                        0.18,
+                    ),
+                    ctx.animate_value_with_time(
+                        egui::Id::new("nest_grp_w_2"),
+                        if cur_idx == 2 { 1.6_f32 } else { 1.0_f32 },
+                        0.18,
+                    ),
+                ];
+                let total_w = weights[0] + weights[1] + weights[2];
+                let mut cur_x = bar_r.left();
+                let mut active_seg_r: Option<Rect> = None;
+
+                for (i, &(mode, label)) in modes.iter().enumerate() {
+                    let seg_w = bar_r.width() * (weights[i] / total_w);
+                    let x1 = if i == 2 {
+                        bar_r.right()
+                    } else {
+                        cur_x + seg_w
+                    };
+                    let seg_r = Rect::from_min_max(
+                        Pos2::new(cur_x, bar_r.top()),
+                        Pos2::new(x1, bar_r.bottom()),
+                    );
+                    cur_x = x1;
+
+                    let is_act = cur_idx == i;
+                    let resp = ui
+                        .interact(seg_r, egui::Id::new(("nest_grp_bar_seg", i)), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let seg_bg = if is_act {
+                        indigo_bg
+                    } else if resp.hovered() {
+                        BG_3
+                    } else {
+                        BG_1
+                    };
+                    p.rect_filled(seg_r, 0.0_f32, seg_bg);
+                    if i > 0 {
+                        p.line_segment(
+                            [seg_r.left_top(), seg_r.left_bottom()],
+                            Stroke::new(1.0_f32, LINE),
+                        );
                     }
-                });
-            });
+                    if is_act {
+                        active_seg_r = Some(seg_r);
+                    }
+                    p.text(
+                        seg_r.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(FS_SM),
+                        if is_act {
+                            indigo_tx
+                        } else if resp.hovered() {
+                            TX
+                        } else {
+                            TX_2
+                        },
+                    );
+                    if resp.clicked() && !is_act {
+                        self.group_mode = mode;
+                        self.collapsed_mat_groups.clear();
+                    }
+                }
+                // Najpierw neutralna linia podziału, na wierzchu wyraźny pasek akcentu Indygo (nie jest nadpisywany!)
+                p.line_segment(
+                    [
+                        Pos2::new(bar_r.left(), bar_r.bottom() - 0.5_f32),
+                        Pos2::new(bar_r.right(), bar_r.bottom() - 0.5_f32),
+                    ],
+                    Stroke::new(1.0_f32, LINE),
+                );
+                if let Some(sr) = active_seg_r {
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(sr.left(), sr.bottom() - 2.5_f32),
+                            Pos2::new(sr.right(), sr.bottom()),
+                        ),
+                        0.0_f32,
+                        indigo,
+                    );
+                }
+            }
+            NestLeftTab::Sheets => {
+                let unp_total: usize = self
+                    .result
+                    .as_ref()
+                    .map(|r| r.unplaced.iter().map(|u| u.quantity).sum())
+                    .unwrap_or(0);
+                if unp_total > 0 {
+                    Frame::NONE
+                        .fill(BG_1)
+                        .stroke(Stroke::new(1.0_f32, LINE))
+                        .inner_margin(Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.set_width((left_w - 20.0_f32).max(80.0_f32));
+                            ui.set_height(20.0_f32);
+                            ui.horizontal_centered(|ui| {
+                                if btn(
+                                    ui,
+                                    BtnSpec::ghost(
+                                        "nest_unp_jump",
+                                        &format!("Niezmieszczone: {unp_total}"),
+                                    )
+                                    .icon(Icon::Warning)
+                                    .active(self.show_unplaced_tab)
+                                    .height(19.0),
+                                )
+                                .clicked()
+                                {
+                                    self.show_unplaced_tab = !self.show_unplaced_tab;
+                                }
+                            });
+                        });
+                }
+            }
+            NestLeftTab::StockSheets => {}
+        }
 
         // ── PAS 5b (od dołu): Jedna stała stopka 24 px + animowany pasek zbiorczy (140 ms) ──
         let batch_active =
@@ -2681,7 +2508,7 @@ impl NestingUiState {
                 }
             }
             NestLeftTab::StockSheets => {
-                if let Some(m) = self.draw_left_stock_sheets_list(ui, left_w, search_query) {
+                if let Some(m) = self.draw_left_stock_sheets_list(ui, left_w, search_query, cfg) {
                     status_msg = Some(m);
                 }
             }
@@ -2946,7 +2773,7 @@ impl NestingUiState {
         let mut group_order: Vec<(String, f64, Vec<usize>)> = Vec::new();
         if self.group_mode == NestGroupMode::None {
             if !items.is_empty() {
-                group_order.push((String::new(), 0.0, (0..items.len()).collect()));
+                group_order.push(("Wszystkie".to_string(), 0.0, (0..items.len()).collect()));
             }
         } else {
             let mut key_to_pos: HashMap<String, usize> = HashMap::new();
@@ -3075,21 +2902,45 @@ impl NestingUiState {
                                     placement_info.as_ref()
                                 };
 
-                                let thumb_pts: Vec<[f64; 2]> =
-                                    if loaded.dxf_program.outline.len() >= 3 {
-                                        loaded
-                                            .dxf_program
-                                            .outline
-                                            .iter()
-                                            .map(|v| [v.x, v.y])
-                                            .collect()
+                                let (thumb_pts, thumb_holes): (Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>) =
+                                    if let Some(snap) = self.last_parts_snapshot.get(&part_id) {
+                                        (snap.outer_contour.clone(), snap.inner_holes.clone())
                                     } else {
-                                        vec![
-                                            [0.0, 0.0],
-                                            [loaded.dxf_program.length, 0.0],
-                                            [loaded.dxf_program.length, loaded.dxf_program.width],
-                                            [0.0, loaded.dxf_program.width],
-                                        ]
+                                        let outer = if loaded.dxf_program.outline.len() >= 3 {
+                                            loaded
+                                                .dxf_program
+                                                .outline
+                                                .iter()
+                                                .map(|v| [v.x, v.y])
+                                                .collect()
+                                        } else {
+                                            vec![
+                                                [0.0, 0.0],
+                                                [loaded.dxf_program.length, 0.0],
+                                                [loaded.dxf_program.length, loaded.dxf_program.width],
+                                                [0.0, loaded.dxf_program.width],
+                                            ]
+                                        };
+                                        let holes = loaded
+                                            .dxf_program
+                                            .operations
+                                            .iter()
+                                            .filter_map(|op| match op {
+                                                tekton_core::model::Operation::MillPocket {
+                                                    is_through: true,
+                                                    circle: None,
+                                                    contour,
+                                                    ..
+                                                } if contour.len() >= 3 => Some(
+                                                    contour
+                                                        .iter()
+                                                        .map(|v| [v.x, v.y])
+                                                        .collect::<Vec<[f64; 2]>>(),
+                                                ),
+                                                _ => None,
+                                            })
+                                            .collect();
+                                        (outer, holes)
                                     };
 
                                 let mut actions = TileActions::default();
@@ -3107,7 +2958,7 @@ impl NestingUiState {
                                     cur_thk,
                                     item.area_m2_one,
                                     &thumb_pts,
-                                    &[],
+                                    &thumb_holes,
                                     &mut ov.quantity,
                                     cur_grain,
                                     rot_allowed,
@@ -3256,15 +3107,16 @@ impl NestingUiState {
                 sticky_info
             });
 
-        // Przyklejony nagłówek aktywnej grupy (sticky header na wierzchu ScrollArea, przycięty do inner_rect)
+        // Przyklejony nagłówek aktywnej grupy (sticky header na wierzchu ScrollArea, dokładnie od górnej krawędzi bez szpary)
         if let Some((sk, scnt, spcs, sarea, son, scoll, body_end_y)) = scroll_out.inner {
-            let top_y = (body_end_y - 26.0).min(scroll_out.inner_rect.top());
+            let clip_r = scroll_out.inner_rect;
+            let top_y = (body_end_y - 26.0).min(clip_r.top());
             let sr = Rect::from_min_size(
-                Pos2::new(scroll_out.inner_rect.left(), top_y),
-                Vec2::new(scroll_out.inner_rect.width(), 26.0),
+                Pos2::new(clip_r.left(), top_y),
+                Vec2::new(clip_r.width(), 26.0),
             );
-            let mut sticky_ui = ui.new_child(egui::UiBuilder::new().max_rect(scroll_out.inner_rect));
-            sticky_ui.set_clip_rect(scroll_out.inner_rect);
+            let mut sticky_ui = ui.new_child(egui::UiBuilder::new().max_rect(clip_r));
+            sticky_ui.set_clip_rect(clip_r);
             let (clicked_hdr, clicked_eye) = paint_sticky_group_header(
                 &mut sticky_ui,
                 sr,
@@ -3897,7 +3749,8 @@ impl NestingUiState {
                 }
 
                 let mut clicked_sheet: Option<usize> = None;
-                let inner_w = (row_outer_w - 22.0_f32).max(160.0_f32);
+                let row_h = 116.0_f32;
+                let preview_w = 116.0_f32; // kwadrat równy wysokości wiersza
 
                 for (s_i, sheet) in res.sheets.iter().enumerate() {
                     if !q.is_empty()
@@ -3912,135 +3765,240 @@ impl NestingUiState {
                     let prev_hov = ctx
                         .data_mut(|d| d.get_temp::<bool>(sh_id.with("hov")).unwrap_or(false));
                     let hov_t = ctx.animate_bool_with_time(sh_id.with("hova"), prev_hov, 0.10);
-                    let bg = if is_active {
-                        lerp_color(BG_SEL, Color32::from_rgb(24, 54, 68), hov_t)
-                    } else {
-                        lerp_color(BG_1, Color32::from_rgb(30, 36, 42), hov_t)
-                    };
+                    // Aktywny wiersz NIE ma niebieskiego tła — wyłącznie niebieską krawędź 3 px po lewej
+                    let bg = lerp_color(BG_2, BG_3, hov_t);
                     let util_col = if sheet.utilization_pct >= 75.0 {
-                        OK
+                        Color32::from_rgb(34, 197, 94) // żywa zieleń (#22c55e)
                     } else if sheet.utilization_pct >= 50.0 {
                         ACC_2
                     } else {
-                        WARN
+                        Color32::from_rgb(255, 168, 60) // brzoskwiniowy (#ffa83c)
                     };
                     let mut open_sheet_ppm: Option<Pos2> = None;
 
-                    let resp = Frame::NONE
-                        .fill(bg)
-                        .inner_margin(Margin::symmetric(11, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(inner_w);
-                            ui.spacing_mut().item_spacing.y = 4.0_f32;
+                    let (r, inter) =
+                        ui.allocate_exact_size(Vec2::new(row_outer_w, row_h), Sense::click());
+                    let inter = inter.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let p = ui.painter();
+                    p.rect_filled(r, 0.0_f32, bg);
 
-                            ui.horizontal(|ui| {
-                                let sheet_hdr = if let Some(ref st_name) = sheet.stock_sheet_name {
-                                    format!("Płyta {} · [{st_name}]", s_i + 1)
-                                } else {
-                                    format!("Płyta {}", s_i + 1)
-                                };
-                                ui.label(
-                                    RichText::new(sheet_hdr)
-                                        .monospace()
-                                        .size(FS_MD)
-                                        .strong()
-                                        .color(if is_active { Color32::WHITE } else { TX }),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let m_resp = icon_btn(
-                                            ui,
-                                            &format!("sh_card_more_{s_i}"),
-                                            Icon::More,
-                                            19.0,
-                                            false,
-                                            true,
-                                            Some("Akcje dla tej płyty (PPM)"),
+                    // Podział: lewa kolumna info + prawa kwadratowa kolumna podglądu (ciemniejsze tło)
+                    let split_x = (r.right() - preview_w).max(r.left() + 120.0_f32);
+                    let info_r = Rect::from_min_max(
+                        Pos2::new(r.left() + 12.0_f32, r.top() + 10.0_f32),
+                        Pos2::new(split_x - 11.0_f32, r.bottom() - 9.0_f32),
+                    );
+                    let prev_r = Rect::from_min_max(
+                        Pos2::new(split_x, r.top()),
+                        r.right_bottom(),
+                    );
+                    p.rect_filled(prev_r, 0.0_f32, BG_CANVAS);
+
+                    // Wiersz 1: "Płyta N" (lewo) + "%" (prawo, bez ciężkiego badge'a na miniaturze)
+                    p.text(
+                        info_r.left_top(),
+                        Align2::LEFT_TOP,
+                        format!("Płyta {}", s_i + 1),
+                        FontId::monospace(FS_MD + 1.0_f32),
+                        if is_active { Color32::WHITE } else { TX },
+                    );
+                    p.text(
+                        Pos2::new(info_r.right(), info_r.top()),
+                        Align2::RIGHT_TOP,
+                        format!("{:.0}%", sheet.utilization_pct),
+                        FontId::monospace(FS_MD + 0.5_f32),
+                        util_col,
+                    );
+
+                    // Wiersz 2: wymiar płyty pod nazwą
+                    p.text(
+                        Pos2::new(info_r.left(), info_r.top() + 21.0_f32),
+                        Align2::LEFT_TOP,
+                        format!(
+                            "{} × {} mm",
+                            format_num(sheet.sheet_length),
+                            format_num(sheet.sheet_width)
+                        ),
+                        FontId::monospace(FS_SM),
+                        TX_2,
+                    );
+
+                    // Wiersz 3: materiał / nazwa arkusza
+                    let mat_lbl = if let Some(ref st_name) = sheet.stock_sheet_name {
+                        format!("{} · {st_name}", sheet.material_group)
+                    } else {
+                        sheet.material_group.clone()
+                    };
+                    let mut mat_job = egui::text::LayoutJob::simple_singleline(
+                        mat_lbl,
+                        FontId::proportional(FS_XS),
+                        TX_3,
+                    );
+                    mat_job.wrap = egui::text::TextWrapping {
+                        max_width: info_r.width().max(40.0_f32),
+                        max_rows: 1,
+                        break_anywhere: false,
+                        overflow_character: Some('…'),
+                    };
+                    let mat_galley = p.layout_job(mat_job);
+                    p.galley(
+                        Pos2::new(info_r.left(), info_r.top() + 39.0_f32),
+                        mat_galley,
+                        TX_3,
+                    );
+
+                    // Dół lewej kolumny: wykorzystane m² (lewo) + odpad m² (prawo) nad paskiem postępu 4 px
+                    let used_m2 = sheet.used_area_mm2 * 1e-6;
+                    let bar_r = Rect::from_min_max(
+                        Pos2::new(info_r.left(), info_r.bottom() - 4.0_f32),
+                        Pos2::new(info_r.right(), info_r.bottom()),
+                    );
+                    let meta_y = bar_r.top() - 4.0_f32;
+                    p.text(
+                        Pos2::new(info_r.left(), meta_y),
+                        Align2::LEFT_BOTTOM,
+                        format!("{used_m2:.2} m²"),
+                        FontId::monospace(FS_XS),
+                        util_col,
+                    );
+                    p.text(
+                        Pos2::new(info_r.right(), meta_y),
+                        Align2::RIGHT_BOTTOM,
+                        format!("odpad {:.2} m²", sheet.waste_m2),
+                        FontId::monospace(FS_XS),
+                        TX_3,
+                    );
+
+                    p.rect_filled(bar_r, 0.0_f32, BG_0);
+                    let fill_w = bar_r.width()
+                        * (sheet.utilization_pct as f32 / 100.0).clamp(0.0, 1.0);
+                    if fill_w > 0.0 {
+                        p.rect_filled(
+                            Rect::from_min_size(bar_r.left_top(), Vec2::new(fill_w, bar_r.height())),
+                            0.0_f32,
+                            util_col,
+                        );
+                    }
+
+                    // Pionowa linia podziału + miniatura rozkładu płyty
+                    p.line_segment(
+                        [Pos2::new(split_x, r.top()), Pos2::new(split_x, r.bottom())],
+                        Stroke::new(1.0_f32, LINE),
+                    );
+                    let thumb_area = prev_r.shrink(10.0_f32);
+                    let sw = sheet.sheet_length.max(1.0);
+                    let sh = sheet.sheet_width.max(1.0);
+                    let scale = (thumb_area.width() as f64 / sw)
+                        .min(thumb_area.height() as f64 / sh) as f32;
+                    let draw_w = sw as f32 * scale;
+                    let draw_h = sh as f32 * scale;
+                    let ox = thumb_area.center().x - draw_w * 0.5;
+                    let oy = thumb_area.center().y - draw_h * 0.5;
+                    let sr = Rect::from_min_size(Pos2::new(ox, oy), Vec2::new(draw_w, draw_h));
+                    let to_scr = |px: f64, py: f64| -> Pos2 {
+                        Pos2::new(ox + px as f32 * scale, oy + draw_h - py as f32 * scale)
+                    };
+
+                    // Cała powierzchnia płyty ukośnie zakreskowana pod spodem (wolne miejsce, bez osobnego bloku resztki)
+                    let hatch_stroke =
+                        Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(133, 142, 156, 60));
+                    let hatch_step = 7.0_f32;
+                    let hp = p.with_clip_rect(sr);
+                    let mut hx = sr.left() - sr.height();
+                    while hx < sr.right() + sr.height() {
+                        hp.line_segment(
+                            [Pos2::new(hx, sr.bottom()), Pos2::new(hx + sr.height(), sr.top())],
+                            hatch_stroke,
+                        );
+                        hx += hatch_step;
+                    }
+
+                    // Ułożone formatki na miniaturze: najpierw kryjąca maska BG_CANVAS (chowa kreskowanie pod formatką),
+                    // potem półprzezroczyste wypełnienie kolorem tieru i obrys
+                    let part_fill =
+                        Color32::from_rgba_unmultiplied(util_col.r(), util_col.g(), util_col.b(), 110);
+                    let part_stroke = Stroke::new(0.85_f32, util_col);
+                    let mut draw_order: Vec<usize> = (0..sheet.placed.len()).collect();
+                    draw_order.sort_by_key(|&i| usize::from(sheet.placed[i].inside_frame));
+                    for i in draw_order {
+                        let inst = &sheet.placed[i];
+                        if inst.transformed_contour.len() >= 3 {
+                            let pts: Vec<Pos2> = inst
+                                .transformed_contour
+                                .iter()
+                                .map(|pt| to_scr(pt[0], pt[1]))
+                                .collect();
+                            crate::viewport::draw_filled_concave_poly(p, &pts, BG_CANVAS);
+                            crate::viewport::draw_filled_concave_poly(p, &pts, part_fill);
+                            let mut closed = pts;
+                            if let Some(&first) = closed.first() {
+                                closed.push(first);
+                                p.add(egui::Shape::line(closed, part_stroke));
+                            }
+                            // Wytnij faktyczne otwory wewnętrzne (tło BG_CANVAS + obrys)
+                            if let Some(part) = self.last_parts_snapshot.get(&inst.part_id) {
+                                let rot_rad = inst.rotation_deg.to_radians();
+                                for hole in &part.inner_holes {
+                                    if hole.len() >= 3 {
+                                        let h_pts: Vec<Pos2> = hole
+                                            .iter()
+                                            .map(|&pt| {
+                                                let w = tekton_core::nesting::transform_pt(
+                                                    pt,
+                                                    inst.reflected,
+                                                    rot_rad,
+                                                    inst.tx,
+                                                    inst.ty,
+                                                );
+                                                to_scr(w[0], w[1])
+                                            })
+                                            .collect();
+                                        crate::viewport::draw_filled_concave_poly(
+                                            p,
+                                            &h_pts,
+                                            BG_CANVAS,
                                         );
-                                        if m_resp.clicked() {
-                                            open_sheet_ppm = Some(m_resp.rect.left_bottom());
-                                        }
-                                        ui.label(
-                                            RichText::new(format!("{:.1}%", sheet.utilization_pct))
-                                                .monospace()
-                                                .size(FS_MD)
-                                                .strong()
-                                                .color(util_col),
-                                        );
-                                    },
-                                );
-                            });
+                                        p.add(egui::Shape::closed_line(h_pts, part_stroke));
+                                    }
+                                }
+                            }
+                        }
+                    }
 
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!(
-                                            "{} · {}×{}",
-                                            sheet.material_group,
-                                            format_num(sheet.sheet_length),
-                                            format_num(sheet.sheet_width)
-                                        ))
-                                        .monospace()
-                                        .size(FS_XS)
-                                        .color(TX_2),
-                                    )
-                                    .truncate(),
-                                );
-                                let rem_suffix = sheet
-                                    .remnants
-                                    .iter()
-                                    .find(|r| !r.hidden)
-                                    .map(|r| format!(" · {} ({}×{})", r.code, format_num(r.bbox_w), format_num(r.bbox_h)))
-                                    .unwrap_or_default();
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} szt. · odpad {:.2} m²{rem_suffix}",
-                                        sheet.placed.len(),
-                                        sheet.waste_m2
-                                    ))
-                                    .monospace()
-                                    .size(FS_XS)
-                                    .color(TX_3),
-                                );
-                            });
+                    // Obrys płyty — sama linia bez wypełnienia (rysowana na wierzchu)
+                    let outline_stroke = Stroke::new(1.2_f32, Color32::from_rgb(86, 94, 109));
+                    if let Some(ref cnt) = sheet.sheet_contour {
+                        if cnt.len() >= 3 {
+                            let mut pts: Vec<Pos2> =
+                                cnt.iter().map(|pt| to_scr(pt[0], pt[1])).collect();
+                            if let Some(&first) = pts.first() {
+                                pts.push(first);
+                                p.add(egui::Shape::line(pts, outline_stroke));
+                            }
+                        }
+                    } else {
+                        p.rect_stroke(sr, 0.0_f32, outline_stroke, StrokeKind::Inside);
+                    }
 
-                            let (bar_rect, _) = ui.allocate_exact_size(
-                                Vec2::new(inner_w, 4.0_f32),
-                                Sense::hover(),
-                            );
-                            ui.painter().rect_filled(bar_rect, 0.0_f32, BG_0);
-                            let fill_w = bar_rect.width()
-                                * (sheet.utilization_pct as f32 / 100.0).clamp(0.0, 1.0);
-                            ui.painter().rect_filled(
-                                Rect::from_min_size(
-                                    bar_rect.left_top(),
-                                    Vec2::new(fill_w, bar_rect.height()),
-                                ),
-                                0.0_f32,
-                                util_col,
-                            );
-                        })
-                        .response;
-
-                    let r = resp.rect;
                     let is_sh_hov = ui.rect_contains_pointer(r);
                     ctx.data_mut(|d| d.insert_temp(sh_id.with("hov"), is_sh_hov));
                     if is_active {
-                        ui.painter().line_segment(
-                            [r.left_top(), r.left_bottom()],
-                            Stroke::new(2.5_f32, ACC_2),
+                        p.rect_filled(
+                            Rect::from_min_size(r.left_top(), Vec2::new(3.0_f32, r.height())),
+                            0.0_f32,
+                            ACC_2,
                         );
                     }
-                    ui.painter()
-                        .line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0_f32, LINE));
+                    p.line_segment(
+                        [
+                            Pos2::new(r.left(), r.bottom() - 0.5),
+                            Pos2::new(r.right(), r.bottom() - 0.5),
+                        ],
+                        Stroke::new(1.0_f32, LINE_2),
+                    );
 
-                    let inter = resp
-                        .interact(Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                     if inter.hovered() {
-                        ui_kit::set_hint(&ctx, "Klik: otwórz płytę · PPM: przelicz, eksportuj lub odmróź");
+                        ui_kit::set_hint(&ctx, "Klik: otwórz płytę · PPM: przelicz, eksportuj lub usuń pustą");
                     }
                     if inter.clicked() && open_sheet_ppm.is_none() {
                         clicked_sheet = Some(s_i);
@@ -4234,6 +4192,7 @@ impl NestingUiState {
         ui: &mut egui::Ui,
         left_w: f32,
         search_query: &str,
+        cfg: &AppConfig,
     ) -> Option<String> {
         let mut status_out: Option<String> = None;
         let mut persist_needed = false;
@@ -4250,6 +4209,299 @@ impl NestingUiState {
         {
             if let Some(first_sel) = self.stock_sheets.iter().find(|s| s.selected) {
                 start_rename = Some((first_sel.id, first_sel.name.clone()));
+            }
+        }
+
+        // Dolny pasek przypięty nad stopką: opcjonalny formularz Wariant C + przyciski [+ Materiał] | [+ DXF]
+        let mut save_new_rect = false;
+        let mut open_dxf_clicked = false;
+        egui::TopBottomPanel::bottom("nest_stock_bottom_actions")
+            .frame(Frame::NONE.fill(BG_1).stroke(Stroke::new(1.0_f32, LINE)))
+            .show_inside(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                if self.add_rect_open {
+                    let rem_yellow = Color32::from_rgb(234, 179, 8); // #eab308
+                    let rem_yellow_bg = Color32::from_rgba_unmultiplied(234, 179, 8, 42);
+                    let is_rem = self.new_rect_kind == StockSheetKind::Remnant;
+                    let mode_col = if is_rem { rem_yellow } else { ACC_2 };
+                    let mode_bg = if is_rem {
+                        rem_yellow_bg
+                    } else {
+                        Color32::from_rgba_unmultiplied(ACC_2.r(), ACC_2.g(), ACC_2.b(), 40)
+                    };
+                    // Neutralna ramka (bez niebieskiej / żółtej obwódki wokół całego formularza)
+                    Frame::NONE
+                        .fill(BG_0)
+                        .stroke(Stroke::new(1.0_f32, LINE_2))
+                        .inner_margin(Margin::symmetric(8, 8))
+                        .show(ui, |ui| {
+                            ui.set_width((left_w - 18.0_f32).max(120.0_f32));
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 6.0);
+
+                            // Wiersz 1: przełącznik PEŁNA / RESZTKA + pole Nazwa
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (kind, lbl) in [
+                                    (StockSheetKind::Full, "PEŁNA"),
+                                    (StockSheetKind::Remnant, "RESZTKA"),
+                                ] {
+                                    let active = self.new_rect_kind == kind;
+                                    let act_col = if kind == StockSheetKind::Remnant {
+                                        rem_yellow
+                                    } else {
+                                        ACC_2
+                                    };
+                                    let fill = if active {
+                                        if kind == StockSheetKind::Remnant {
+                                            rem_yellow_bg
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(ACC.r(), ACC.g(), ACC.b(), 44)
+                                        }
+                                    } else {
+                                        BG_2
+                                    };
+                                    let stroke_c = if active { act_col } else { LINE_2 };
+                                    let txt_c = if active { act_col } else { TX_2 };
+                                    let b_resp = ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(lbl)
+                                                    .monospace()
+                                                    .size(FS_XS)
+                                                    .strong()
+                                                    .color(txt_c),
+                                            )
+                                            .fill(fill)
+                                            .stroke(Stroke::new(1.0_f32, stroke_c))
+                                            .corner_radius(0.0_f32)
+                                            .min_size(Vec2::new(62.0, 26.0)),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if b_resp.clicked() {
+                                        self.new_rect_kind = kind;
+                                    }
+                                }
+                                let nm_w = ui.available_width().max(60.0);
+                                ui.add_sized(
+                                    [nm_w, 26.0],
+                                    egui::TextEdit::singleline(&mut self.new_rect_name)
+                                        .font(FontId::monospace(FS_SM))
+                                        .hint_text("Nazwa / kod"),
+                                );
+                            });
+
+                            // Wiersz 2: równe pola wymiarów X × Y rozciągnięte na całe wolne miejsce + wektorowe ikony ✕ / ✓
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let btns_reserve = 28.0 * 2.0 + 4.0 * 2.0; // cancel + ok + gaps
+                                let sep_w = 12.0;
+                                let avail_for_dims = (ui.available_width() - btns_reserve - sep_w - 8.0).max(110.0);
+                                let each_dim_w = (avail_for_dims * 0.5).floor();
+
+                                num_field_f64(
+                                    ui,
+                                    "inline_rect_l_nf",
+                                    &mut self.new_rect_len,
+                                    100.0..=6000.0,
+                                    10.0,
+                                    0,
+                                    "mm",
+                                    None,
+                                    each_dim_w,
+                                    26.0,
+                                    true,
+                                );
+                                ui.label(RichText::new("×").size(FS_SM).color(TX_3));
+                                num_field_f64(
+                                    ui,
+                                    "inline_rect_w_nf",
+                                    &mut self.new_rect_wid,
+                                    100.0..=6000.0,
+                                    10.0,
+                                    0,
+                                    "mm",
+                                    None,
+                                    each_dim_w,
+                                    26.0,
+                                    true,
+                                );
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let (ok_r, ok_resp) = ui.allocate_exact_size(
+                                            Vec2::new(28.0, 26.0),
+                                            Sense::click(),
+                                        );
+                                        let ok_resp = ok_resp
+                                            .on_hover_text("Dodaj materiał / resztkę")
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        let ok_p = ui.painter();
+                                        ok_p.rect_filled(ok_r, 0.0_f32, mode_bg);
+                                        ok_p.rect_stroke(
+                                            ok_r,
+                                            0.0_f32,
+                                            Stroke::new(1.0_f32, mode_col),
+                                            StrokeKind::Inside,
+                                        );
+                                        ui_kit::draw_icon(
+                                            ok_p,
+                                            Icon::Check,
+                                            Rect::from_center_size(ok_r.center(), Vec2::splat(13.0)),
+                                            mode_col,
+                                        );
+                                        if ok_resp.clicked() {
+                                            save_new_rect = true;
+                                        }
+
+                                        let (c_r, cancel_resp) = ui.allocate_exact_size(
+                                            Vec2::new(28.0, 26.0),
+                                            Sense::click(),
+                                        );
+                                        let cancel_resp = cancel_resp
+                                            .on_hover_text("Anuluj")
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        let c_hov = cancel_resp.hovered();
+                                        let c_fill = if c_hov {
+                                            Color32::from_rgb(138, 34, 34)
+                                        } else {
+                                            BG_2
+                                        };
+                                        let c_stroke = if c_hov {
+                                            Color32::from_rgb(230, 72, 72)
+                                        } else {
+                                            LINE_2
+                                        };
+                                        let c_col = if c_hov { Color32::WHITE } else { TX_2 };
+                                        let cp = ui.painter();
+                                        cp.rect_filled(c_r, 0.0_f32, c_fill);
+                                        cp.rect_stroke(
+                                            c_r,
+                                            0.0_f32,
+                                            Stroke::new(1.0_f32, c_stroke),
+                                            StrokeKind::Inside,
+                                        );
+                                        ui_kit::draw_icon(
+                                            cp,
+                                            Icon::Close,
+                                            Rect::from_center_size(c_r.center(), Vec2::splat(12.0)),
+                                            c_col,
+                                        );
+                                        if cancel_resp.clicked() {
+                                            self.add_rect_open = false;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+
+                // Dwa równe neutralne szare przyciski: [+ Materiał] | [+ DXF]
+                let btn_h = 30.0_f32;
+                let (bar_r, _) =
+                    ui.allocate_exact_size(Vec2::new(left_w, btn_h), Sense::hover());
+                let p = ui.painter();
+                let mid_x = bar_r.center().x;
+                let r_mat = Rect::from_min_max(bar_r.left_top(), Pos2::new(mid_x, bar_r.bottom()));
+                let r_dxf = Rect::from_min_max(Pos2::new(mid_x, bar_r.top()), bar_r.right_bottom());
+
+                let mat_resp = ui
+                    .interact(r_mat, egui::Id::new("nest_stock_add_mat_bot"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Dodaj prostokątny arkusz lub resztkę");
+                let mat_bg = if self.add_rect_open {
+                    BG_2
+                } else if mat_resp.hovered() {
+                    Color32::from_rgb(38, 42, 48)
+                } else {
+                    BG_1
+                };
+                p.rect_filled(r_mat, 0.0_f32, mat_bg);
+                p.text(
+                    r_mat.center(),
+                    Align2::CENTER_CENTER,
+                    "+ Materiał",
+                    FontId::proportional(FS_SM),
+                    if self.add_rect_open || mat_resp.hovered() {
+                        Color32::WHITE
+                    } else {
+                        TX
+                    },
+                );
+                if mat_resp.clicked() {
+                    if !self.add_rect_open {
+                        self.new_rect_name = next_remnant_code(&self.stock_sheets, &[]);
+                    }
+                    self.add_rect_open = !self.add_rect_open;
+                }
+
+                p.line_segment(
+                    [Pos2::new(mid_x, bar_r.top()), Pos2::new(mid_x, bar_r.bottom())],
+                    Stroke::new(1.0_f32, LINE),
+                );
+
+                let dxf_resp = ui
+                    .interact(r_dxf, egui::Id::new("nest_stock_add_dxf_bot"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Zaimportuj kształtowy arkusz z pliku .dxf");
+                let dxf_bg = if dxf_resp.hovered() {
+                    Color32::from_rgb(38, 42, 48)
+                } else {
+                    BG_1
+                };
+                p.rect_filled(r_dxf, 0.0_f32, dxf_bg);
+                p.text(
+                    r_dxf.center(),
+                    Align2::CENTER_CENTER,
+                    "+ DXF",
+                    FontId::proportional(FS_SM),
+                    if dxf_resp.hovered() { Color32::WHITE } else { TX },
+                );
+                if dxf_resp.clicked() {
+                    open_dxf_clicked = true;
+                }
+            });
+
+        if save_new_rect {
+            let nm = if self.new_rect_name.trim().is_empty() {
+                if self.new_rect_kind == StockSheetKind::Remnant {
+                    next_remnant_code(&self.stock_sheets, &[])
+                } else {
+                    format!(
+                        "Płyta {}×{}",
+                        format_num(self.new_rect_len),
+                        format_num(self.new_rect_wid)
+                    )
+                }
+            } else {
+                self.new_rect_name.trim().to_string()
+            };
+            let id = self.next_stock_id;
+            self.next_stock_id += 1;
+            let mut new_entry = StockSheetEntry::new_rectangle(
+                id,
+                nm.clone(),
+                self.new_rect_len,
+                self.new_rect_wid,
+                self.new_rect_kind == StockSheetKind::Remnant,
+            );
+            new_entry.kind = self.new_rect_kind;
+            self.stock_sheets.push(new_entry);
+            persist_needed = true;
+            self.new_rect_name = next_remnant_code(&self.stock_sheets, &[]);
+            self.add_rect_open = false;
+            let msg = format!(
+                "Dodano arkusz {nm} ({}×{} mm)",
+                format_num(self.new_rect_len),
+                format_num(self.new_rect_wid)
+            );
+            ui_kit::push_toast(&ctx, ToastKind::Success, msg.clone());
+            status_out = Some(msg);
+        }
+        if open_dxf_clicked {
+            if let Some(m) = self.open_stock_dxf_files_dialog(&cfg.default_open_dir) {
+                status_out = Some(m);
             }
         }
 
@@ -4273,12 +4525,13 @@ impl NestingUiState {
                         ui,
                         empty_r,
                         "Brak arkuszy i resztek w bazie",
-                        "Użyj + Prostokąt / + DXF powyżej lub upuść plik .DXF",
+                        "Użyj + Materiał / + DXF poniżej lub upuść plik .DXF",
                     );
                     return;
                 }
 
-                let inner_w = (row_outer_w - 20.0_f32).max(120.0_f32);
+                let row_h = 62.0_f32;
+                let preview_w = 78.0_f32;
 
                 for entry in &mut self.stock_sheets {
                     if !q.is_empty() && !entry.name.to_lowercase().contains(&q) {
@@ -4286,250 +4539,302 @@ impl NestingUiState {
                     }
 
                     let is_used = entry.used;
+                    let is_full = entry.kind == StockSheetKind::Full;
                     let is_renaming = self.renaming_stock_id == Some(entry.id);
                     let is_editing_dims = self.editing_stock_dims_id == Some(entry.id);
+                    let accent_col = if is_used {
+                        TX_3
+                    } else if is_full {
+                        ACC_2
+                    } else {
+                        Color32::from_rgb(234, 179, 8) // żółty (#eab308) dla resztek
+                    };
                     let stk_id = egui::Id::new(("nest_stock_row", entry.id));
                     let prev_hov = ctx
                         .data_mut(|d| d.get_temp::<bool>(stk_id.with("hov")).unwrap_or(false));
                     let hov_t = ctx.animate_bool_with_time(stk_id.with("hova"), prev_hov, 0.10);
+                    // Arkusze to magazyn — brak stanu zaznaczenia na klik (nie podświetla na niebiesko)
                     let bg = if is_used {
-                        lerp_color(BG_0, Color32::from_rgb(24, 26, 29), hov_t)
-                    } else if entry.selected {
-                        lerp_color(BG_SEL, Color32::from_rgb(24, 54, 68), hov_t)
+                        lerp_color(BG_0, BG_1, hov_t)
                     } else {
-                        lerp_color(BG_1, Color32::from_rgb(30, 36, 42), hov_t)
+                        lerp_color(BG_2, BG_3, hov_t)
                     };
                     let mut open_ppm: Option<Pos2> = None;
 
-                    let resp = Frame::NONE
-                        .fill(bg)
-                        .inner_margin(Margin::symmetric(10, 7))
-                        .show(ui, |ui| {
-                            ui.set_width(inner_w);
-                            ui.spacing_mut().item_spacing.y = 4.0_f32;
+                    let actual_h = if is_editing_dims && entry.is_rectangular {
+                        88.0_f32
+                    } else {
+                        row_h
+                    };
+                    let (r, inter) =
+                        ui.allocate_exact_size(Vec2::new(row_outer_w, actual_h), Sense::click());
+                    let inter = inter.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let p = ui.painter();
+                    p.rect_filled(r, 0.0_f32, bg);
 
+                    // Lewy pasek akcentu 2 px
+                    p.rect_filled(
+                        Rect::from_min_size(r.left_top(), Vec2::new(2.0_f32, r.height())),
+                        0.0_f32,
+                        accent_col,
+                    );
+
+                    let split_x = (r.right() - preview_w).max(r.left() + 120.0_f32);
+                    let info_r = Rect::from_min_max(
+                        Pos2::new(r.left() + 10.0_f32, r.top() + 8.0_f32),
+                        Pos2::new(split_x - 8.0_f32, r.bottom() - 8.0_f32),
+                    );
+                    let prev_r = Rect::from_min_max(Pos2::new(split_x, r.top()), r.right_bottom());
+
+                    // Badge typu (PEŁNA / RESZTKA) — ciemny prostokąt z kolorową lewą krawędzią
+                    let badge_txt = if is_full { "PEŁNA" } else { "RESZTKA" };
+                    let badge_w = if is_full { 46.0_f32 } else { 56.0_f32 };
+                    let badge_r = Rect::from_min_size(
+                        Pos2::new(info_r.right() - badge_w, info_r.top() + 1.0_f32),
+                        Vec2::new(badge_w, 16.0_f32),
+                    );
+                    p.rect_filled(badge_r, 0.0_f32, BG_1);
+                    p.rect_stroke(
+                        badge_r,
+                        0.0_f32,
+                        Stroke::new(1.0_f32, LINE_2),
+                        StrokeKind::Inside,
+                    );
+                    p.rect_filled(
+                        Rect::from_min_size(badge_r.left_top(), Vec2::new(2.0_f32, badge_r.height())),
+                        0.0_f32,
+                        accent_col,
+                    );
+                    p.text(
+                        Pos2::new(badge_r.center().x + 1.0_f32, badge_r.center().y),
+                        Align2::CENTER_CENTER,
+                        badge_txt,
+                        FontId::monospace(9.5_f32),
+                        if is_used { TX_3 } else { TX_2 },
+                    );
+
+                    // Nazwa arkusza (lub inline input podczas zmiany nazwy)
+                    let name_max_w = (info_r.width() - badge_w - 6.0_f32).max(50.0_f32);
+                    if is_renaming {
+                        let name_rect = Rect::from_min_size(
+                            info_r.left_top(),
+                            Vec2::new(name_max_w, 20.0_f32),
+                        );
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(name_rect));
+                        let te_id = egui::Id::new(("stock_rename_te", entry.id));
+                        let te_resp = child.add_sized(
+                            [name_max_w, 20.0_f32],
+                            egui::TextEdit::singleline(&mut self.rename_stock_buf)
+                                .id(te_id)
+                                .font(FontId::monospace(11.0_f32)),
+                        );
+                        if !te_resp.has_focus() && !ui.input(|i| i.pointer.any_pressed()) {
+                            te_resp.request_focus();
+                        }
+                        if ui.input(|i| i.key_pressed(Key::Enter))
+                            || (te_resp.lost_focus()
+                                && !ui.input(|i| i.key_pressed(Key::Escape)))
+                        {
+                            commit_rename = Some((entry.id, self.rename_stock_buf.clone()));
+                        } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                            cancel_rename = true;
+                        }
+                    } else {
+                        let name_col = if is_used { TX_3 } else { TX };
+                        let mut job = egui::text::LayoutJob::simple_singleline(
+                            entry.name.clone(),
+                            FontId::monospace(FS_MD),
+                            name_col,
+                        );
+                        job.wrap = egui::text::TextWrapping {
+                            max_width: name_max_w,
+                            max_rows: 1,
+                            break_anywhere: false,
+                            overflow_character: Some('…'),
+                        };
+                        let nm_g = ui.painter().layout_job(job);
+                        ui.painter().galley(info_r.left_top(), nm_g, name_col);
+                    }
+
+                    // Wiersz 2: wymiar + powierzchnia (lub inline edycja wymiaru)
+                    if is_editing_dims && entry.is_rectangular {
+                        let ed_rect = Rect::from_min_max(
+                            Pos2::new(info_r.left(), info_r.top() + 26.0_f32),
+                            Pos2::new(info_r.right(), info_r.bottom()),
+                        );
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ed_rect));
+                        child.vertical(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                let cb_id = egui::Id::new(("stock_sheet_cb", entry.id));
-                                let mut sel = entry.selected && !entry.used;
-                                if entry.kind == StockSheetKind::Remnant {
-                                    if draw_square_checkbox(ui, cb_id, &mut sel) {
-                                        entry.selected = sel;
-                                        if sel && entry.used {
-                                            entry.used = false;
-                                        }
-                                        persist_needed = true;
-                                    }
-                                }
-                                draw_stock_kind_badge(ui, entry.kind);
-
-                                let name_max_w = (inner_w - 64.0_f32).max(60.0_f32);
-                                if is_renaming {
-                                    let te_id = egui::Id::new(("stock_rename_te", entry.id));
-                                    let te_resp = ui.add_sized(
-                                        [name_max_w, 20.0_f32],
-                                        egui::TextEdit::singleline(&mut self.rename_stock_buf)
-                                            .id(te_id)
-                                            .font(FontId::monospace(11.0_f32)),
-                                    );
-                                    if !te_resp.has_focus()
-                                        && !ui.input(|i| i.pointer.any_pressed())
-                                    {
-                                        te_resp.request_focus();
-                                    }
-                                    if ui.input(|i| i.key_pressed(Key::Enter))
-                                        || (te_resp.lost_focus()
-                                            && !ui.input(|i| i.key_pressed(Key::Escape)))
-                                    {
-                                        commit_rename =
-                                            Some((entry.id, self.rename_stock_buf.clone()));
-                                    } else if ui.input(|i| i.key_pressed(Key::Escape)) {
-                                        cancel_rename = true;
-                                    }
-                                } else {
-                                    let mut rt = RichText::new(&entry.name)
-                                        .monospace()
-                                        .size(FS_MD)
-                                        .strong()
-                                        .color(if is_used {
-                                            TX_3
-                                        } else if entry.selected {
-                                            Color32::WHITE
-                                        } else {
-                                            TX
-                                        });
-                                    if is_used {
-                                        rt = rt.strikethrough();
-                                    }
-                                    // Zwykły klik tylko zaznacza arkusz (zmiana nazwy pod PPM lub F2!)
-                                    let nm_resp = ui.add_sized(
-                                        [name_max_w, 18.0_f32],
-                                        egui::Label::new(rt).truncate().sense(Sense::click()),
-                                    );
-                                    if nm_resp.clicked() {
-                                        if entry.used {
-                                            entry.used = false;
-                                            entry.selected = true;
-                                        } else {
-                                            entry.selected = !entry.selected;
-                                        }
-                                        persist_needed = true;
-                                    }
-                                    if nm_resp.double_clicked() {
-                                        start_rename = Some((entry.id, entry.name.clone()));
-                                    }
-                                }
-
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        if icon_btn(
-                                            ui,
-                                            &format!("stk_del_{}", entry.id),
-                                            Icon::Trash,
-                                            19.0,
-                                            false,
-                                            true,
-                                            Some("Usuń arkusz z bazy"),
-                                        )
-                                        .clicked()
-                                        {
-                                            delete_id = Some(entry.id);
-                                        }
-                                        let m_r = icon_btn(
-                                            ui,
-                                            &format!("stk_more_{}", entry.id),
-                                            Icon::More,
-                                            19.0,
-                                            false,
-                                            true,
-                                            Some("Opcje arkusza (PPM)"),
-                                        );
-                                        if m_r.clicked() {
-                                            open_ppm = Some(m_r.rect.left_bottom());
-                                        }
-                                    },
+                                num_field_f64(
+                                    ui,
+                                    ("stk_ed_l", entry.id),
+                                    &mut self.edit_stock_len,
+                                    100.0..=6000.0,
+                                    10.0,
+                                    0,
+                                    "mm",
+                                    None,
+                                    68.0,
+                                    22.0,
+                                    true,
+                                );
+                                ui.label(RichText::new("×").color(TX_3));
+                                num_field_f64(
+                                    ui,
+                                    ("stk_ed_w", entry.id),
+                                    &mut self.edit_stock_wid,
+                                    100.0..=6000.0,
+                                    10.0,
+                                    0,
+                                    "mm",
+                                    None,
+                                    68.0,
+                                    22.0,
+                                    true,
                                 );
                             });
-
-                            if is_editing_dims && entry.is_rectangular {
-                                ui.horizontal(|ui| {
-                                    num_field_f64(
-                                        ui,
-                                        ("stk_ed_l", entry.id),
-                                        &mut self.edit_stock_len,
-                                        100.0..=6000.0,
-                                        10.0,
-                                        0,
-                                        "mm",
-                                        None,
-                                        76.0,
-                                        22.0,
-                                        true,
+                            ui.horizontal(|ui| {
+                                if icon_btn(
+                                    ui,
+                                    &format!("stk_ed_ok_{}", entry.id),
+                                    Icon::Check,
+                                    20.0,
+                                    true,
+                                    true,
+                                    Some("Zapisz nowy wymiar"),
+                                )
+                                .clicked()
+                                {
+                                    let old_kind = entry.kind;
+                                    *entry = StockSheetEntry::new_rectangle(
+                                        entry.id,
+                                        entry.name.clone(),
+                                        self.edit_stock_len,
+                                        self.edit_stock_wid,
+                                        entry.selected,
                                     );
-                                    ui.label(RichText::new("×").color(TX_3));
-                                    num_field_f64(
-                                        ui,
-                                        ("stk_ed_w", entry.id),
-                                        &mut self.edit_stock_wid,
-                                        100.0..=6000.0,
-                                        10.0,
-                                        0,
-                                        "mm",
-                                        None,
-                                        76.0,
-                                        22.0,
-                                        true,
-                                    );
-                                    if icon_btn(
-                                        ui,
-                                        &format!("stk_ed_ok_{}", entry.id),
-                                        Icon::Check,
-                                        22.0,
-                                        true,
-                                        true,
-                                        Some("Zapisz nowy wymiar"),
-                                    )
-                                    .clicked()
-                                    {
-                                        *entry = StockSheetEntry::new_rectangle(
-                                            entry.id,
-                                            entry.name.clone(),
-                                            self.edit_stock_len,
-                                            self.edit_stock_wid,
-                                            entry.selected,
-                                        );
-                                        self.editing_stock_dims_id = None;
-                                        persist_needed = true;
-                                    }
-                                });
-                            } else {
-                                ui.horizontal(|ui| {
-                                    let shape_lbl = if entry.is_rectangular {
-                                        "Prostokąt"
-                                    } else {
-                                        "Kształt / L"
-                                    };
-                                    let dim_col = if is_used { TX_3 } else { TX_2 };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}×{} mm · {} · {:.2} m²",
-                                            format_num(entry.length),
-                                            format_num(entry.width),
-                                            shape_lbl,
-                                            entry.area_mm2 * 1e-6
-                                        ))
-                                        .monospace()
-                                        .size(FS_XS)
-                                        .color(dim_col),
-                                    );
-
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if is_used {
-                                                ui.label(
-                                                    RichText::new("Wykorzystana")
-                                                        .monospace()
-                                                        .size(FS_XS)
-                                                        .color(TX_3),
-                                                );
-                                            } else if entry.selected {
-                                                ui.label(
-                                                    RichText::new("Do użycia")
-                                                        .monospace()
-                                                        .size(FS_XS)
-                                                        .color(ACC_2),
-                                                );
-                                            }
-                                        },
-                                    );
-                                });
-                            }
-                        })
-                        .response;
-
-                    let r = resp.rect;
-                    let is_stk_hov = ui.rect_contains_pointer(r);
-                    ctx.data_mut(|d| d.insert_temp(stk_id.with("hov"), is_stk_hov));
-                    if !is_used && entry.selected {
-                        ui.painter().line_segment(
-                            [r.left_top(), r.left_bottom()],
-                            Stroke::new(2.2_f32, ACC_2),
+                                    entry.kind = old_kind;
+                                    self.editing_stock_dims_id = None;
+                                    persist_needed = true;
+                                }
+                                if icon_btn(
+                                    ui,
+                                    &format!("stk_ed_cancel_{}", entry.id),
+                                    Icon::Close,
+                                    20.0,
+                                    false,
+                                    true,
+                                    Some("Anuluj"),
+                                )
+                                .clicked()
+                                {
+                                    self.editing_stock_dims_id = None;
+                                }
+                            });
+                        });
+                    } else {
+                        let p = ui.painter();
+                        let dim_col = if is_used { TX_3 } else { TX };
+                        p.text(
+                            Pos2::new(info_r.left(), info_r.bottom() - 1.0_f32),
+                            Align2::LEFT_BOTTOM,
+                            format!(
+                                "{}×{} mm",
+                                format_num(entry.length),
+                                format_num(entry.width)
+                            ),
+                            FontId::monospace(FS_SM),
+                            dim_col,
+                        );
+                        let meta_right = if is_used {
+                            format!("Użyta · {:.2} m²", entry.area_mm2 * 1e-6)
+                        } else if !entry.is_rectangular {
+                            format!("DXF · {:.2} m²", entry.area_mm2 * 1e-6)
+                        } else {
+                            format!("{:.2} m²", entry.area_mm2 * 1e-6)
+                        };
+                        p.text(
+                            Pos2::new(info_r.right(), info_r.bottom() - 1.0_f32),
+                            Align2::RIGHT_BOTTOM,
+                            meta_right,
+                            FontId::monospace(FS_XS),
+                            if is_used { TX_3 } else { TX_2 },
                         );
                     }
-                    ui.painter()
-                        .line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0_f32, LINE));
 
+                    // Prawa kolumna: miniatura kształtu (prostokąt lub kontur DXF)
+                    let p = ui.painter();
+                    p.line_segment(
+                        [Pos2::new(split_x, r.top()), Pos2::new(split_x, r.bottom())],
+                        Stroke::new(1.0_f32, LINE),
+                    );
+                    let thumb_area = prev_r.shrink2(Vec2::new(10.0, 10.0));
+                    let lw = entry.length.max(1.0);
+                    let lh = entry.width.max(1.0);
+                    let scale = (thumb_area.width() as f64 / lw)
+                        .min(thumb_area.height() as f64 / lh) as f32;
+                    let draw_w = lw as f32 * scale;
+                    let draw_h = lh as f32 * scale;
+                    let ox = thumb_area.center().x - draw_w * 0.5;
+                    let oy = thumb_area.center().y - draw_h * 0.5;
+                    // Stonowany podgląd kształtu — delikatnie pokazuje proporcje bez wybijania się ponad wiersz
+                    let shape_fill = if is_used {
+                        Color32::from_rgba_unmultiplied(120, 126, 134, 18)
+                    } else if is_full {
+                        Color32::from_rgba_unmultiplied(ACC_2.r(), ACC_2.g(), ACC_2.b(), 20)
+                    } else {
+                        Color32::from_rgba_unmultiplied(234, 179, 8, 22)
+                    };
+                    let shape_stroke_col = if is_used {
+                        TX_3
+                    } else if is_full {
+                        Color32::from_rgba_unmultiplied(ACC_2.r(), ACC_2.g(), ACC_2.b(), 145)
+                    } else {
+                        Color32::from_rgba_unmultiplied(234, 179, 8, 150)
+                    };
+                    let shape_stroke = Stroke::new(1.0_f32, shape_stroke_col);
+                    if !entry.is_rectangular && entry.contour.len() >= 3 {
+                        let pts: Vec<Pos2> = entry
+                            .contour
+                            .iter()
+                            .map(|pt| {
+                                Pos2::new(ox + pt[0] as f32 * scale, oy + draw_h - pt[1] as f32 * scale)
+                            })
+                            .collect();
+                        crate::viewport::draw_filled_concave_poly(p, &pts, shape_fill);
+                        let mut closed = pts;
+                        if let Some(&first) = closed.first() {
+                            closed.push(first);
+                            p.add(egui::Shape::line(closed, shape_stroke));
+                        }
+                    } else {
+                        let sr = Rect::from_min_size(Pos2::new(ox, oy), Vec2::new(draw_w, draw_h));
+                        p.rect_filled(sr, 0.0_f32, shape_fill);
+                        p.rect_stroke(sr, 0.0_f32, shape_stroke, StrokeKind::Inside);
+                    }
+
+                    p.line_segment(
+                        [
+                            Pos2::new(r.left(), r.bottom() - 0.5),
+                            Pos2::new(r.right(), r.bottom() - 0.5),
+                        ],
+                        Stroke::new(1.0_f32, LINE_2),
+                    );
+
+                    let is_stk_hov = ui.rect_contains_pointer(r);
+                    ctx.data_mut(|d| d.insert_temp(stk_id.with("hov"), is_stk_hov));
                     if is_stk_hov {
                         ui_kit::set_hint(
                             &ctx,
-                            "Ctrl+klik: aktywuj / dezaktywuj · PPM: menu arkusza · F2 / dwuklik: zmień nazwę · Kosz: usuń",
+                            "Dwuklik / F2: zmień nazwę · PPM: edytuj wymiary, duplikuj lub usuń",
                         );
-                        if ctx.input(|i| i.pointer.secondary_clicked()) {
-                            open_ppm = ctx.input(|i| i.pointer.interact_pos());
-                        }
+                    }
+                    if !is_renaming && !is_editing_dims && inter.double_clicked() {
+                        start_rename = Some((entry.id, entry.name.clone()));
+                    }
+                    if inter.secondary_clicked() {
+                        open_ppm = inter.interact_pointer_pos();
                     }
                     if let Some(pos) = open_ppm {
                         self.ctx_menu_left_stock = Some((entry.id, pos));
@@ -6349,7 +6654,7 @@ impl NestingUiState {
                 ui.add_space(4.0);
                 ui.separator();
 
-                // 3. Dolna lista wspólnego JSON-a (Pełne + Resztki) + filtry + "+ Nowy"
+                // 3. Dolna lista wspólnego JSON-a (Pełne + Resztki) + filtry (dodawanie w zakładce Arkusze)
                 ui.horizontal(|ui| {
                     for (fi, lbl) in [(0u8, "Wszystkie"), (1, "Pełne"), (2, "Resztki")] {
                         if btn(
@@ -6363,121 +6668,7 @@ impl NestingUiState {
                             self.popover_stock_filter = fi;
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn(
-                            ui,
-                            BtnSpec::ghost("pop_add_sheet_btn", "+ Nowy")
-                                .active(self.popover_adding_sheet)
-                                .height(20.0),
-                        )
-                        .clicked()
-                        {
-                            self.popover_adding_sheet = !self.popover_adding_sheet;
-                            if self.popover_adding_sheet && self.popover_new_name.trim().is_empty()
-                            {
-                                self.popover_new_name = next_remnant_code(&self.stock_sheets, &[]);
-                            }
-                        }
-                    });
                 });
-
-                if self.popover_adding_sheet {
-                    ui.add_space(4.0);
-                    Frame::NONE
-                        .fill(Color32::from_rgb(17, 33, 41))
-                        .stroke(Stroke::new(1.0_f32, ACC))
-                        .inner_margin(Margin::symmetric(6, 5))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let mut k_idx: usize = match self.popover_new_kind {
-                                    StockSheetKind::Remnant => 0,
-                                    StockSheetKind::Full => 1,
-                                };
-                                if segmented(
-                                    ui,
-                                    "pop_new_sheet_kind",
-                                    &[(None, "Resztka"), (None, "Pełna")],
-                                    &mut k_idx,
-                                    20.0,
-                                    None,
-                                ) {
-                                    self.popover_new_kind = if k_idx == 0 {
-                                        StockSheetKind::Remnant
-                                    } else {
-                                        StockSheetKind::Full
-                                    };
-                                }
-                                num_field_f64(
-                                    ui,
-                                    "pop_new_l",
-                                    &mut self.popover_new_len,
-                                    100.0..=6000.0,
-                                    10.0,
-                                    0,
-                                    "",
-                                    None,
-                                    56.0,
-                                    20.0,
-                                    true,
-                                );
-                                ui.label(RichText::new("×").size(FS_SM).color(TX_2));
-                                num_field_f64(
-                                    ui,
-                                    "pop_new_w",
-                                    &mut self.popover_new_wid,
-                                    100.0..=6000.0,
-                                    10.0,
-                                    0,
-                                    "",
-                                    None,
-                                    56.0,
-                                    20.0,
-                                    true,
-                                );
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.popover_new_name)
-                                        .desired_width(90.0)
-                                        .hint_text("Nazwa"),
-                                );
-                                if btn(
-                                    ui,
-                                    BtnSpec::primary("pop_new_ok", "OK").height(20.0),
-                                )
-                                .clicked()
-                                {
-                                    let nm = if self.popover_new_name.trim().is_empty() {
-                                        if self.popover_new_kind == StockSheetKind::Remnant {
-                                            next_remnant_code(&self.stock_sheets, &[])
-                                        } else {
-                                            format!(
-                                                "Płyta {}×{}",
-                                                format_num(self.popover_new_len),
-                                                format_num(self.popover_new_wid)
-                                            )
-                                        }
-                                    } else {
-                                        self.popover_new_name.trim().to_string()
-                                    };
-                                    let id = self.next_stock_id;
-                                    self.next_stock_id += 1;
-                                    let mut entry = StockSheetEntry::new_rectangle(
-                                        id,
-                                        nm,
-                                        self.popover_new_len,
-                                        self.popover_new_wid,
-                                        self.popover_new_kind == StockSheetKind::Remnant,
-                                    );
-                                    entry.kind = self.popover_new_kind;
-                                    self.stock_sheets.push(entry);
-                                    self.popover_pick_stock_id = Some(id);
-                                    self.popover_adding_sheet = false;
-                                    self.popover_new_name.clear();
-                                    persist_sheets = true;
-                                }
-                            });
-                        });
-                }
 
                 ui.add_space(4.0);
                 Frame::NONE
@@ -7248,6 +7439,23 @@ impl NestingUiState {
                                                     *chg = true;
                                                 }
                                             });
+
+                                            let grained_cnt = self
+                                                .last_parts_snapshot
+                                                .values()
+                                                .filter(|p| {
+                                                    p.grain != GrainDirection::None
+                                                        && p.rotation_90_override != Some(true)
+                                                })
+                                                .count();
+                                            if grained_cnt > 0 {
+                                                ui.add_space(3.0);
+                                                ui.label(
+                                                    RichText::new("Słoje! — Blokada obrotu")
+                                                    .size(FS_XS)
+                                                    .color(WARN),
+                                                );
+                                            }
 
                                             ui.separator();
 
@@ -8519,6 +8727,7 @@ impl NestingUiState {
         if let Some(ref mut res) = self.result {
             if let Some(sheet) = res.sheets.get_mut(sheet_idx) {
                 sheet.placed.push(carry.instance);
+                recompute_sheet_frame_parents(sheet, &self.last_parts_snapshot);
                 sheet.used_area_mm2 = sheet.placed.iter().map(|p| p.area_mm2).sum();
                 let sheet_area_mm2 = (sheet.sheet_length * sheet.sheet_width).max(1.0);
                 sheet.utilization_pct = (sheet.used_area_mm2 / sheet_area_mm2 * 100.0).min(100.0);
@@ -8735,24 +8944,14 @@ impl NestingUiState {
         self.cursor_mm = pointer_mm;
 
         // Najpierw wyznacz najechaną formatkę i obsłuż interaktywne przesuwanie z jagua-rs!
-        self.hovered_instance_idx = None;
-        if let Some(sheet_ref) = self
-            .result
-            .as_ref()
-            .and_then(|r| r.sheets.get(self.active_sheet_idx))
-        {
-            let mut best_hov_area = f64::INFINITY;
-            for (inst_idx, inst) in sheet_ref.placed.iter().enumerate() {
-                if let Some((mx, my)) = pointer_mm {
-                    if point_in_polygon([mx, my], &inst.transformed_contour)
-                        && inst.area_mm2 < best_hov_area
-                    {
-                        best_hov_area = inst.area_mm2;
-                        self.hovered_instance_idx = Some(inst_idx);
-                    }
-                }
-            }
-        }
+        self.hovered_instance_idx = pointer_mm.and_then(|(mx, my)| {
+            self.result
+                .as_ref()
+                .and_then(|r| r.sheets.get(self.active_sheet_idx))
+                .and_then(|sheet_ref| {
+                    hit_test_sheet_instance([mx, my], sheet_ref, &self.last_parts_snapshot)
+                })
+        });
 
         // Przesuwanie i wstawianie formatki chwyconej ze Schowka (ikona kursora)
         let mut carry_handled_click = false;
@@ -8839,20 +9038,19 @@ impl NestingUiState {
                 if ui.input(|i| i.key_pressed(Key::R)) && !ptr_in_drawer {
                     let rot_mode = NestRotationMode::from_ini_str(&cfg.nest_rotation_mode);
                     let shift_down = ui.input(|i| i.modifiers.shift);
-                    if let Some(step_deg) = rot_mode.manual_rotate_step_deg(shift_down) {
-                        let (ntx, nty, nrot) = carry
-                            .collider
-                            .rotate_ccw_unconstrained(&carry.instance, step_deg);
-                        carry
-                            .collider
-                            .apply_pose_to_instance(&mut carry.instance, ntx, nty, nrot);
-                    } else {
-                        ui_kit::push_toast(
-                            ui.ctx(),
-                            ToastKind::Warning,
-                            "Obrót formatki zablokowany (ustawienie kąta w Zaawansowane: 0°)",
-                        );
-                    }
+                    let (p_grain, p_rot_ov) = self
+                        .last_parts_snapshot
+                        .get(&carry.instance.part_id)
+                        .map(|p| (p.grain, p.rotation_90_override))
+                        .unwrap_or((GrainDirection::None, None));
+                    let step_deg =
+                        rot_mode.effective_manual_rotate_step(p_grain, p_rot_ov, shift_down);
+                    let (ntx, nty, nrot) = carry
+                        .collider
+                        .rotate_ccw_unconstrained(&carry.instance, step_deg);
+                    carry
+                        .collider
+                        .apply_pose_to_instance(&mut carry.instance, ntx, nty, nrot);
                 }
 
                 if let Some(sheet_ref) = self
@@ -8900,6 +9098,13 @@ impl NestingUiState {
                             cfg,
                         );
                     } else {
+                        if let Some(sheet_mut) = self
+                            .result
+                            .as_mut()
+                            .and_then(|r| r.sheets.get_mut(prev_drag.sheet_idx))
+                        {
+                            recompute_sheet_frame_parents(sheet_mut, &self.last_parts_snapshot);
+                        }
                         remnant_dirty_sheet = Some(prev_drag.sheet_idx);
                     }
                 }
@@ -8961,8 +9166,10 @@ impl NestingUiState {
                     let target_tx = mx - drag.grab_offset_mm.0;
                     let target_ty = my - drag.grab_offset_mm.1;
                     if drag.ghost_mode {
-                        let (tx_now, ty_now, rot_now, refl_now, center_now) = {
+                        let (tx_now, ty_now, rot_now, refl_now, center_now, parent_key, dx, dy) = {
                             if let Some(inst) = sheet_mut.placed.get_mut(drag.inst_idx) {
+                                let old_tx = inst.tx;
+                                let old_ty = inst.ty;
                                 drag.collider.apply_pose_to_instance(
                                     inst,
                                     target_tx,
@@ -8975,11 +9182,15 @@ impl NestingUiState {
                                     inst.rotation_deg,
                                     inst.reflected,
                                     inst.label_center,
+                                    (inst.part_id, inst.copy_index),
+                                    inst.tx - old_tx,
+                                    inst.ty - old_ty,
                                 )
                             } else {
-                                (0.0, 0.0, 0.0, false, [0.0, 0.0])
+                                (0.0, 0.0, 0.0, false, [0.0, 0.0], (0, 0), 0.0, 0.0)
                             }
                         };
+                        translate_instance_children(sheet_mut, parent_key, dx, dy);
                         drag.ghost_outside = is_center_outside_sheet(center_now, sheet_mut);
                         drag.ghost_colliding =
                             drag.collider.collides(tx_now, ty_now, rot_now, refl_now);
@@ -9011,14 +9222,24 @@ impl NestingUiState {
                             inst.rotation_deg,
                             inst.reflected,
                         );
-                        if let Some(inst_mut) = sheet_mut.placed.get_mut(drag.inst_idx) {
+                        let (dx, dy, parent_key) = if let Some(inst_mut) = sheet_mut.placed.get_mut(drag.inst_idx) {
+                            let old_tx = inst_mut.tx;
+                            let old_ty = inst_mut.ty;
                             drag.collider.apply_pose_to_instance(
                                 inst_mut,
                                 new_tx,
                                 new_ty,
                                 inst_mut.rotation_deg,
                             );
-                        }
+                            (
+                                inst_mut.tx - old_tx,
+                                inst_mut.ty - old_ty,
+                                (inst_mut.part_id, inst_mut.copy_index),
+                            )
+                        } else {
+                            (0.0, 0.0, (0, 0))
+                        };
+                        translate_instance_children(sheet_mut, parent_key, dx, dy);
                         drag.blocked_last_frame = blocked;
                         drag.ghost_colliding = false;
                         drag.ghost_outside = false;
@@ -9038,16 +9259,25 @@ impl NestingUiState {
                 }
             }
 
-            // Klawisz R obraca formatkę o krok z szuflady Zaawansowane (0° = blokada, 90°, 5°, 360° = 15° / Shift+R = 1°)
+            // Klawisz R obraca formatkę (0° = 180°, słoje = zawsze 180°, 90°, 5°, 360° = 15° / Shift+R = 1°)
             if ui.input(|i| i.key_pressed(Key::R)) && !ptr_in_drawer {
                 let rot_mode = NestRotationMode::from_ini_str(&cfg.nest_rotation_mode);
-                if let Some(step_deg) = rot_mode.manual_rotate_step_deg(shift_down) {
                 let target_idx = self
                     .active_drag
                     .as_ref()
                     .map(|d| d.inst_idx)
                     .or(self.hovered_instance_idx);
                 if let Some(t_idx) = target_idx {
+                    let (p_grain, p_rot_ov) = self
+                        .result
+                        .as_ref()
+                        .and_then(|r| r.sheets.get(self.active_sheet_idx))
+                        .and_then(|sh| sh.placed.get(t_idx))
+                        .and_then(|inst| self.last_parts_snapshot.get(&inst.part_id))
+                        .map(|p| (p.grain, p.rotation_90_override))
+                        .unwrap_or((GrainDirection::None, None));
+                    let step_deg =
+                        rot_mode.effective_manual_rotate_step(p_grain, p_rot_ov, shift_down);
                     let pre_rot_snap = self.snapshot_for_undo();
                     let mut rotated_ok = false;
                     let allow_ghost_rot = self
@@ -9077,12 +9307,33 @@ impl NestingUiState {
                                     col.try_rotate_ccw(&sheet_mut.placed[t_idx], step_deg)
                                 };
                                 if let Some((ntx, nty, nrot)) = rot_pose {
+                                    let old_center = sheet_mut.placed[t_idx].label_center;
+                                    let old_rot = sheet_mut.placed[t_idx].rotation_deg;
+                                    let parent_key = (
+                                        sheet_mut.placed[t_idx].part_id,
+                                        sheet_mut.placed[t_idx].copy_index,
+                                    );
                                     col.apply_pose_to_instance(
                                         &mut sheet_mut.placed[t_idx],
                                         ntx,
                                         nty,
                                         nrot,
                                     );
+                                    let new_center = sheet_mut.placed[t_idx].label_center;
+                                    let delta_deg = nrot - old_rot;
+                                    rotate_instance_children(
+                                        sheet_mut,
+                                        parent_key,
+                                        old_center,
+                                        new_center,
+                                        delta_deg,
+                                    );
+                                    if self.active_drag.is_none() {
+                                        recompute_sheet_frame_parents(
+                                            sheet_mut,
+                                            &self.last_parts_snapshot,
+                                        );
+                                    }
                                     rotated_ok = true;
                                     let c_now = sheet_mut.placed[t_idx].label_center;
                                     let refl_now = sheet_mut.placed[t_idx].reflected;
@@ -9113,13 +9364,6 @@ impl NestingUiState {
                             remnant_dirty_sheet = Some(self.active_sheet_idx);
                         }
                     }
-                }
-                } else if self.active_drag.is_some() || self.hovered_instance_idx.is_some() {
-                    ui_kit::push_toast(
-                        ui.ctx(),
-                        ToastKind::Warning,
-                        "Obrót formatki zablokowany (ustawienie kąta w Zaawansowane: 0°)",
-                    );
                 }
             }
 
@@ -9191,18 +9435,9 @@ impl NestingUiState {
         self.hovered_instance_idx = None;
 
         if let Some(ref sheet) = active_sheet {
-            // Wybieraj najmniejszy (np. wewnętrzny detal w ramie), gdy kursor leży nad ramą
-            let mut best_hov_area = f64::INFINITY;
-            for (inst_idx, inst) in sheet.placed.iter().enumerate() {
-                if let Some((mx, my)) = pointer_mm {
-                    if point_in_polygon([mx, my], &inst.transformed_contour)
-                        && inst.area_mm2 < best_hov_area
-                    {
-                        best_hov_area = inst.area_mm2;
-                        self.hovered_instance_idx = Some(inst_idx);
-                    }
-                }
-            }
+            // Wybieraj trafioną formatkę z pominięciem pustych otworów ram oraz priorytetem dla dzieci w ramie
+            self.hovered_instance_idx = pointer_mm
+                .and_then(|(mx, my)| hit_test_sheet_instance([mx, my], sheet, &self.last_parts_snapshot));
 
             let hovered_remnant_idx: Option<usize> = if self.hovered_instance_idx.is_none() {
                 pointer_mm.and_then(|(mx, my)| {
@@ -9231,7 +9466,11 @@ impl NestingUiState {
                 );
             }
 
-            for (inst_idx, inst) in sheet.placed.iter().enumerate() {
+            // Najpierw formatki nadrzędne / zwykłe (z wyciętymi otworami), potem dzieci zagnieżdżone w otworach
+            let mut canvas_draw_order: Vec<usize> = (0..sheet.placed.len()).collect();
+            canvas_draw_order.sort_by_key(|&i| usize::from(sheet.placed[i].inside_frame));
+            for inst_idx in canvas_draw_order {
+                let inst = &sheet.placed[inst_idx];
                 let is_hov = self.hovered_instance_idx == Some(inst_idx);
                 let is_sel = self.selected_part_id == Some(inst.part_id);
                 let is_enabled = self.is_part_enabled(inst.part_id, step_panels);
@@ -9278,6 +9517,47 @@ impl NestingUiState {
                         base_tint
                     };
                     crate::viewport::draw_filled_concave_poly(&painter, &pts, fill_col);
+                    // Wytnij faktyczne otwory wewnętrzne w geometrii (tło płyty BG_CANVAS + obrys)
+                    if let Some(part) = self.last_parts_snapshot.get(&inst.part_id) {
+                        if !part.inner_holes.is_empty() {
+                            let rot_rad = inst.rotation_deg.to_radians();
+                            let hole_stroke = if in_cix {
+                                Stroke::new(
+                                    if is_hov { 1.4_f32 } else { 1.0_f32 },
+                                    if is_hov {
+                                        Color32::from_rgb(155, 165, 178)
+                                    } else {
+                                        Color32::from_rgb(92, 98, 108)
+                                    },
+                                )
+                            } else {
+                                Stroke::new(1.25_f32, part_color_solid(inst.part_id))
+                            };
+                            for hole in &part.inner_holes {
+                                if hole.len() >= 3 {
+                                    let h_pts: Vec<Pos2> = hole
+                                        .iter()
+                                        .map(|&pt| {
+                                            let w = tekton_core::nesting::transform_pt(
+                                                pt,
+                                                inst.reflected,
+                                                rot_rad,
+                                                inst.tx,
+                                                inst.ty,
+                                            );
+                                            to_screen(w[0], w[1])
+                                        })
+                                        .collect();
+                                    crate::viewport::draw_filled_concave_poly(
+                                        &painter,
+                                        &h_pts,
+                                        BG_CANVAS,
+                                    );
+                                    painter.add(Shape::closed_line(h_pts, hole_stroke));
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Warstwy wewnętrzne (ukryte w trybie Rozkrój CIX)
@@ -9480,6 +9760,32 @@ impl NestingUiState {
                     } else {
                         Color32::from_rgb(255, 162, 48)
                     };
+                    if let Some(part) = self.last_parts_snapshot.get(&inst.part_id) {
+                        let rot_rad = inst.rotation_deg.to_radians();
+                        for hole in &part.inner_holes {
+                            if hole.len() >= 3 {
+                                let h_pts: Vec<Pos2> = hole
+                                    .iter()
+                                    .map(|&pt| {
+                                        let w = tekton_core::nesting::transform_pt(
+                                            pt,
+                                            inst.reflected,
+                                            rot_rad,
+                                            inst.tx,
+                                            inst.ty,
+                                        );
+                                        to_screen(w[0], w[1])
+                                    })
+                                    .collect();
+                                crate::viewport::draw_filled_concave_poly(
+                                    &painter,
+                                    &h_pts,
+                                    BG_CANVAS,
+                                );
+                                draw_dashed_polygon(&painter, &h_pts, Stroke::new(1.5_f32, dash_col));
+                            }
+                        }
+                    }
                     draw_dashed_polygon(&painter, &pts, Stroke::new(2.2_f32, dash_col));
                 }
                 let c_pos = to_screen(inst.label_center[0], inst.label_center[1]);
@@ -10376,7 +10682,23 @@ fn paint_kafelek_d_preview(
         crate::viewport::draw_filled_concave_poly(painter, &screen_pts, fill_col);
     }
 
-    // Strzałka usłojenia w kolorze tła kafelka — wygląda jak wycięcie w podglądzie kształtu
+    // Obrys główny: 2.2 px ciągły (wygaszony przez opacity dla wyłączonych)
+    let main_stroke = Stroke::new(2.2_f32, stroke_col);
+    painter.add(Shape::closed_line(screen_pts, main_stroke));
+
+    // Otwory wewnętrzne (fill = kolor tła kafelka, stroke 1.5 px w kolorze formatki)
+    let has_holes = inner_holes.iter().any(|h| h.len() >= 3);
+    for hole in inner_holes {
+        if hole.len() >= 3 {
+            let h_pts: Vec<Pos2> = hole.iter().map(map_pt).collect();
+            crate::viewport::draw_filled_concave_poly(painter, &h_pts, cutout_bg);
+            painter.add(Shape::closed_line(h_pts, Stroke::new(1.5_f32, stroke_col)));
+        }
+    }
+
+    // Strzałka usłojenia:
+    // - dla pełnej formatki: wycięcie w kolorze tła kafelka (cutout_bg),
+    // - dla ramy z otworem: rysowana na wierzchu w kolorze akcentu (stroke_col), aby była widoczna również nad otworem.
     if grain != GrainDirection::None && w > 8.0 && h > 8.0 {
         let cx = ox + w * 0.5;
         let cy = oy_top + h * 0.5;
@@ -10415,25 +10737,13 @@ fn paint_kafelek_d_preview(
             map_arrow(a_end, 0.0),
             map_arrow(a_neck, b_head),
         ];
-        painter.add(Shape::convex_polygon(shaft, cutout_bg, Stroke::NONE));
-        painter.add(Shape::convex_polygon(head, cutout_bg, Stroke::NONE));
-    }
-
-    // Obrys główny: 2.2 px ciągły (wygaszony przez opacity dla wyłączonych)
-    let main_stroke = Stroke::new(2.2_f32, stroke_col);
-    painter.add(Shape::closed_line(screen_pts, main_stroke));
-
-    // Otwory wewnętrzne (fill = kolor tła kafelka, stroke 1.5 px w kolorze formatki)
-    for hole in inner_holes {
-        if hole.len() >= 3 {
-            let h_pts: Vec<Pos2> = hole.iter().map(map_pt).collect();
-            painter.add(Shape::convex_polygon(
-                h_pts.clone(),
-                cutout_bg,
-                Stroke::NONE,
-            ));
-            painter.add(Shape::closed_line(h_pts, Stroke::new(1.5_f32, stroke_col)));
-        }
+        let arrow_col = if has_holes {
+            ui_kit::with_alpha(stroke_col, 0.88)
+        } else {
+            cutout_bg
+        };
+        painter.add(Shape::convex_polygon(shaft, arrow_col, Stroke::NONE));
+        painter.add(Shape::convex_polygon(head, arrow_col, Stroke::NONE));
     }
 }
 
@@ -10696,13 +11006,13 @@ fn draw_nest_part_row_modern(
     if ui.is_rect_visible(r) {
         let p = ui.painter();
         p.rect_filled(r, 0.0_f32, row_bg);
-        // Wyraźna linia separująca (1.5 px, jaśniejsza od tła) między kolejnymi kafelkami
+        // Wyraźna linia separująca (1 px, jaśniejsza LINE_2) między kolejnymi kafelkami
         p.line_segment(
             [
-                Pos2::new(r.left(), r.bottom() - 0.75),
-                Pos2::new(r.right(), r.bottom() - 0.75),
+                Pos2::new(r.left(), r.bottom() - 0.5),
+                Pos2::new(r.right(), r.bottom() - 0.5),
             ],
-            Stroke::new(1.5_f32, Color32::from_rgb(50, 54, 58)),
+            Stroke::new(1.0_f32, LINE_2),
         );
 
         // Tło i pionowe linie szyny (30 px)
@@ -11160,6 +11470,61 @@ fn compute_shift_snap_delta(
     }
 
     (best_dx, best_dy)
+}
+
+/// Zwraca indeks formatki pod kursorem `pt` na arkuszu `sheet`.
+/// Pomija punkty leżące w pustych otworach wewnętrznych (`inner_holes`) ram oraz daje priorytet
+/// formatkom zagnieżdżonym w otworze (`inside_frame`), niezależnie od ich pola netto względem ramy.
+fn hit_test_sheet_instance(
+    pt: [f64; 2],
+    sheet: &NestedSheet,
+    parts_map: &HashMap<u64, NestInputPart>,
+) -> Option<usize> {
+    let mut best: Option<(usize, bool, f64)> = None;
+    for (inst_idx, inst) in sheet.placed.iter().enumerate() {
+        if !point_in_polygon(pt, &inst.transformed_contour) {
+            continue;
+        }
+        let in_hole = parts_map.get(&inst.part_id).is_some_and(|part| {
+            if part.inner_holes.is_empty() {
+                return false;
+            }
+            let rot_rad = inst.rotation_deg.to_radians();
+            part.inner_holes.iter().any(|hole| {
+                if hole.len() < 3 {
+                    return false;
+                }
+                let world_hole: Vec<[f64; 2]> = hole
+                    .iter()
+                    .map(|&hp| {
+                        tekton_core::nesting::transform_pt(
+                            hp,
+                            inst.reflected,
+                            rot_rad,
+                            inst.tx,
+                            inst.ty,
+                        )
+                    })
+                    .collect();
+                point_in_polygon(pt, &world_hole)
+            })
+        });
+        if in_hole {
+            continue;
+        }
+        let cand_child = inst.inside_frame;
+        let cand_area = inst.area_mm2;
+        let better = match best {
+            None => true,
+            Some((_, best_child, best_area)) => {
+                (cand_child && !best_child) || (cand_child == best_child && cand_area < best_area)
+            }
+        };
+        if better {
+            best = Some((inst_idx, cand_child, cand_area));
+        }
+    }
+    best.map(|(idx, _, _)| idx)
 }
 
 fn is_center_outside_sheet(center: [f64; 2], sheet: &NestedSheet) -> bool {

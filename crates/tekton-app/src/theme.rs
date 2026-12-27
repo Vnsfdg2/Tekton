@@ -32,25 +32,25 @@ pub const SP_XS: f32 = 4.0;
 pub const SP_SM: f32 = 8.0;
 pub const SP_MD: f32 = 12.0;
 
-// ── Paleta z makiety nanxing-makieta.html (ostre, płaskie CAD/Windows UI) ──
-pub const BG_0: Color32 = Color32::from_rgb(14, 14, 14); // #0e0e0e
-pub const BG_1: Color32 = Color32::from_rgb(18, 18, 18); // #121212
-pub const BG_2: Color32 = Color32::from_rgb(22, 22, 22); // #161616
-pub const BG_3: Color32 = Color32::from_rgb(27, 27, 27); // #1b1b1b
-pub const BG_CANVAS: Color32 = Color32::from_rgb(12, 12, 12); // #0c0c0c
+// ── Paleta grafitowo-stalowa (ostre, płaskie CAD/Windows UI) ──
+pub const BG_0: Color32 = Color32::from_rgb(10, 11, 13); // #0a0b0d
+pub const BG_1: Color32 = Color32::from_rgb(17, 18, 20); // #111214
+pub const BG_2: Color32 = Color32::from_rgb(21, 23, 26); // #15171a
+pub const BG_3: Color32 = Color32::from_rgb(28, 31, 38); // #1c1f26
+pub const BG_CANVAS: Color32 = Color32::from_rgb(12, 13, 16); // #0c0d10
 pub const BG_STATUS: Color32 = Color32::from_rgb(13, 17, 20); // #0d1114
 pub const BG_SEL: Color32 = Color32::from_rgb(17, 33, 41); // #112129
 pub const BG_PRI: Color32 = Color32::from_rgb(12, 58, 73); // #0c3a49
 pub const BG_PRI_HOV: Color32 = Color32::from_rgb(15, 75, 95); // #0f4b5f
-pub const BG_SEC: Color32 = Color32::from_rgb(26, 26, 26); // #1a1a1a
-pub const BG_SEC_HOV: Color32 = Color32::from_rgb(34, 36, 38); // #222426
+pub const BG_SEC: Color32 = Color32::from_rgb(26, 28, 34); // #1a1c22
+pub const BG_SEC_HOV: Color32 = Color32::from_rgb(34, 38, 46); // #22262e
 
-pub const LINE: Color32 = Color32::from_rgb(37, 37, 37); // #252525
-pub const LINE_2: Color32 = Color32::from_rgb(48, 48, 48); // #303030
+pub const LINE: Color32 = Color32::from_rgb(38, 41, 48); // #262930
+pub const LINE_2: Color32 = Color32::from_rgb(52, 57, 68); // #343944
 
-pub const TX: Color32 = Color32::from_rgb(205, 209, 212); // #cdd1d4
-pub const TX_2: Color32 = Color32::from_rgb(138, 144, 150); // #8a9096
-pub const TX_3: Color32 = Color32::from_rgb(91, 97, 103); // #5b6167
+pub const TX: Color32 = Color32::from_rgb(214, 218, 224); // #d6dae0
+pub const TX_2: Color32 = Color32::from_rgb(154, 162, 175); // #9aa2af
+pub const TX_3: Color32 = Color32::from_rgb(109, 116, 128); // #6d7480
 
 pub const ACC: Color32 = Color32::from_rgb(14, 138, 176); // #0e8ab0
 pub const ACC_2: Color32 = Color32::from_rgb(20, 168, 212); // #14a8d4

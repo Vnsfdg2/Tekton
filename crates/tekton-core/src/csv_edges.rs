@@ -1821,6 +1821,7 @@ FORMATKA_WIOR;784;482;18;1;Wieniec dolny;;;;;;;;6950;;;WIOROWA;LUMENA;;;;0;1D0K;
             area_mm2: bw * bh,
             paired_slant: false,
             inside_frame: false,
+            parent_part: None,
             frozen: false,
         };
 
