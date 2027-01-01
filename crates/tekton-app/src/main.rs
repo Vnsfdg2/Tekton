@@ -29,7 +29,7 @@ fn main() -> eframe::Result<()> {
         .with_inner_size([1440.0, 860.0])
         .with_min_inner_size([1180.0, 640.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!(
-        "../../../reference/tekton_256.png"
+        "../../../assets/icons/tekton_256.png"
     )) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }

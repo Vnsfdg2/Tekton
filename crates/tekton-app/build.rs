@@ -9,7 +9,7 @@ fn main() {
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let ref_dir = manifest_dir.join("../../reference");
+    let ref_dir = manifest_dir.join("../../assets/icons");
 
     let icons = [
         (1u32, "tekton.ico"),

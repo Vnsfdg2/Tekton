@@ -9,7 +9,7 @@ fn main() {
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let ico_path = manifest_dir.join("../../reference/tekton_cli.ico");
+    let ico_path = manifest_dir.join("../../assets/icons/tekton_cli.ico");
     println!("cargo:rerun-if-changed={}", ico_path.display());
 
     let Ok(ico_abs) = fs::canonicalize(&ico_path) else {

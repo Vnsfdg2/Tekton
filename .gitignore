@@ -1,7 +1,19 @@
+# Rust / Cargo build artifacts
 /target
 **/*.rs.bk
 *.pdb
+
+# Local runtime configuration & logs
+nanxing_config.ini
+tekton_config.ini
+*.log
+*.tmp
+
+# Local exports & test scratch directories
 SCX_NANXING/
 test_out/
 test_out_skos/
-nanxing_config.ini
+
+# Local working notes & internal docs
+TODO.md
+docs/
