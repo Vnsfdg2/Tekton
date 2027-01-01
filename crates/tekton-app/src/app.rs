@@ -44,7 +44,7 @@ use tekton_core::project_io::{
     merge_and_save_tek_parts, record_recent_project, save_recent_projects, save_tek_project,
     tek_parts_path_for_dir,
 };
-use tekton_core::scx_writer::render_scx_xml_full;
+use tekton_core::scx_writer::{render_scx_xml_full_with_map, ScxLineTarget};
 use tekton_core::transforms::{
     PanelTransform, build_scx_passes, ensure_saw_grooves_on_top_with_steps, format_transforms_chip,
     has_dual_scx_passes_with_saw, recompute_panel_warnings,
@@ -2775,6 +2775,7 @@ impl eframe::App for NanxingStudioApp {
         self.hover_edge_from_inspector = None;
         self.hover_outline_seg_from_inspector = None;
         self.hover_dxf_layer = None;
+        self.viewport.scx_hovered_op = None;
 
         self.handle_shortcuts(ctx);
         self.draw_top_bar(ctx);
@@ -2869,42 +2870,6 @@ impl eframe::App for NanxingStudioApp {
             &mut self.edge_waste_pct_by_pair,
             default_csv_dir.as_deref(),
         ) {
-            CsvViewerAction::SavedCurrent(path) => {
-                let fname = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("plik.csv")
-                    .to_string();
-                if !self.panels.is_empty() {
-                    let mut programs: Vec<PanelProgram> =
-                        self.panels.iter().map(|p| p.program.clone()).collect();
-                    match apply_csv_edges_from_file(&path, &mut programs) {
-                        Ok(matched) => {
-                            if matched > 0 {
-                                for (dst, prog) in self.panels.iter_mut().zip(programs.into_iter()) {
-                                    for face in 1u8..=4u8 {
-                                        if !dst.edge_manual[(face - 1) as usize] {
-                                            let v = prog.edges.get(face);
-                                            dst.program.edges.set(face, v);
-                                            dst.dxf_program.edges.set(face, v);
-                                        }
-                                    }
-                                }
-                                self.csv_matched_panels = matched;
-                                self.set_status(format!(
-                                    "Zapisano CSV {fname} i odświeżono obrzeża ({matched}/{} formatek)",
-                                    self.panels.len()
-                                ));
-                            } else {
-                                self.set_status(format!("Zapisano zmiany w pliku CSV: {fname}"));
-                            }
-                        }
-                        Err(e) => self.set_status(format!("Zapisano {fname}, ale błąd odświeżania obrzeży: {e}")),
-                    }
-                } else {
-                    self.set_status(format!("Zapisano zmiany w pliku CSV: {fname}"));
-                }
-            }
             CsvViewerAction::ExportedAs(path) => {
                 let fname = path
                     .file_name()
@@ -7122,7 +7087,7 @@ impl NanxingStudioApp {
                                 });
                         }
                         BottomTab::ProgramCode => {
-                            let xml = render_scx_xml_full(
+                            let (xml, line_map) = render_scx_xml_full_with_map(
                                 prog,
                                 self.cfg.saw_blade_thickness,
                                 self.cfg.max_saw_groove_width,
@@ -7150,15 +7115,32 @@ impl NanxingStudioApp {
                                     Frame::NONE.inner_margin(Margin::symmetric(8, 6)).show(
                                         ui,
                                         |ui| {
+                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                            let cur_sel = self.selection;
                                             for (i, line) in xml.lines().enumerate() {
-                                                ui.horizontal(|ui| {
+                                                let target = line_map
+                                                    .iter()
+                                                    .find(|s| i >= s.line_start && i <= s.line_end)
+                                                    .map(|s| s.target);
+                                                let is_sel_line = match target {
+                                                    Some(ScxLineTarget::Op(oi)) => {
+                                                        cur_sel == Some(Selection::Op(oi))
+                                                    }
+                                                    Some(ScxLineTarget::Edge(f)) => {
+                                                        cur_sel == Some(Selection::Edge(f))
+                                                    }
+                                                    None => false,
+                                                };
+                                                let row_resp = ui.horizontal(|ui| {
                                                     ui.label(
                                                         RichText::new(format!("{:>3} ", i + 1))
                                                             .monospace()
                                                             .size(10.5_f32)
                                                             .color(Color32::from_rgb(68, 68, 68)),
                                                     );
-                                                    let lcol = if line.contains("<Machining") {
+                                                    let lcol = if is_sel_line {
+                                                        Color32::WHITE
+                                                    } else if line.contains("<Machining") {
                                                         ACC_2
                                                     } else if line.contains("<Panel")
                                                         || line.contains("<Root")
@@ -7174,6 +7156,59 @@ impl NanxingStudioApp {
                                                             .color(lcol),
                                                     );
                                                 });
+                                                if let Some(tgt) = target {
+                                                    let interact = row_resp
+                                                        .response
+                                                        .interact(egui::Sense::click())
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    if is_sel_line {
+                                                        ui.painter().rect_filled(
+                                                            row_resp.response.rect,
+                                                            0.0_f32,
+                                                            Color32::from_rgba_unmultiplied(
+                                                                ACC_2.r(),
+                                                                ACC_2.g(),
+                                                                ACC_2.b(),
+                                                                38,
+                                                            ),
+                                                        );
+                                                    } else if interact.hovered() {
+                                                        ui.painter().rect_filled(
+                                                            row_resp.response.rect,
+                                                            0.0_f32,
+                                                            Color32::from_rgba_unmultiplied(
+                                                                ACC_2.r(),
+                                                                ACC_2.g(),
+                                                                ACC_2.b(),
+                                                                24,
+                                                            ),
+                                                        );
+                                                    }
+                                                    if interact.hovered() {
+                                                        match tgt {
+                                                            ScxLineTarget::Op(oi) => {
+                                                                self.viewport.scx_hovered_op =
+                                                                    Some(oi);
+                                                            }
+                                                            ScxLineTarget::Edge(f) => {
+                                                                self.hover_edge_from_inspector =
+                                                                    Some(f);
+                                                            }
+                                                        }
+                                                    }
+                                                    if interact.clicked() {
+                                                        self.selection = match tgt {
+                                                            ScxLineTarget::Op(oi) => {
+                                                                Some(Selection::Op(oi))
+                                                            }
+                                                            ScxLineTarget::Edge(f) => {
+                                                                Some(Selection::Edge(f))
+                                                            }
+                                                        };
+                                                    }
+                                                }
                                             }
                                         },
                                     );
@@ -7299,30 +7334,8 @@ impl NanxingStudioApp {
                         self.active_scx_pass = 0;
                     }
                     let active_pass_ref = &passes_bar[cur_pass];
-                    let manual_flips = loaded_ref
-                        .user_transforms
-                        .iter()
-                        .filter(|&&xf| xf == PanelTransform::FlipUpsideDown)
-                        .count();
-                    let is_upside_down_side =
-                        (manual_flips % 2 == 1) ^ active_pass_ref.is_second_side_pass;
-
-                    let side_note: Option<(&str, Color32)> = if is_upside_down_side {
-                        Some((
-                            if active_pass_ref.is_second_side_pass {
-                                "Druga strona formatki · obrót 180° (_STR2)"
-                            } else {
-                                "Druga strona formatki"
-                            },
-                            Color32::from_rgb(72, 214, 198),
-                        ))
-                    } else {
-                        None
-                    };
-
                     let warnings_ref = &active_pass_ref.scx_program.warnings;
-                    let show_bar =
-                        passes_bar.len() > 1 || side_note.is_some() || !warnings_ref.is_empty();
+                    let show_bar = passes_bar.len() > 1 || !warnings_ref.is_empty();
 
                     if show_bar {
                         let mut next_pass = cur_pass;
@@ -7393,21 +7406,8 @@ impl NanxingStudioApp {
                                             }
                                         }
 
-                                        if side_note.is_some() || !warnings_ref.is_empty() {
-                                            ui.separator();
-                                        }
-                                    }
-
-                                    if let Some((note_txt, note_col)) = side_note {
-                                        icon_widget(ui, Icon::RotateCcw, 12.0, note_col);
-                                        ui.label(
-                                            RichText::new(note_txt)
-                                                .monospace()
-                                                .size(10.5_f32)
-                                                .color(note_col),
-                                        );
                                         if !warnings_ref.is_empty() {
-                                            ui.label(RichText::new("·").color(TX_3));
+                                            ui.separator();
                                         }
                                     }
 

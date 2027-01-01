@@ -622,7 +622,7 @@ fn draw_zoomed_mill_canvas(
     }
 
     // 6. Zarys docelowej geometrii obróbki (próg wręgu / kontur gniazda / linia podcięcia)
-    draw_target_feature_reference(&clipped, op, scale, &sx, &sy);
+    draw_target_feature_reference(&clipped, op, panel.length, panel.width, scale, &sx, &sy);
 
     // 7. Wyliczone przejścia freza (pas szerokości Øfrez + strzałki posuwu + kierunek docisku obrzeża + START/KONIEC)
     for (p_idx, pass) in passes.iter().enumerate() {
@@ -695,6 +695,8 @@ fn draw_zoomed_mill_canvas(
 fn draw_target_feature_reference(
     painter: &egui::Painter,
     op: &Operation,
+    panel_l: f64,
+    panel_w: f64,
     scale: f32,
     sx: &dyn Fn(f64) -> f32,
     sy: &dyn Fn(f64) -> f32,
@@ -733,10 +735,29 @@ fn draw_target_feature_reference(
             let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
             draw_dashed_poly(painter, &pts, true, 5.0, 3.5, Stroke::new(1.15_f32, ref_col));
         }
-        Operation::MillPocket { contour, .. } => {
+        Operation::MillPocket {
+            contour,
+            informative_only,
+            target,
+            ..
+        } => {
+            let clip_to_panel =
+                *informative_only || *target == tekton_core::model::OpTarget::Nesting;
             let pts: Vec<Pos2> = tessellate_loop(contour, 6.0)
                 .iter()
-                .map(|q| Pos2::new(sx(q[0]), sy(q[1])))
+                .map(|q| {
+                    let x = if clip_to_panel {
+                        q[0].clamp(0.0, panel_l.max(0.0))
+                    } else {
+                        q[0]
+                    };
+                    let y = if clip_to_panel {
+                        q[1].clamp(0.0, panel_w.max(0.0))
+                    } else {
+                        q[1]
+                    };
+                    Pos2::new(sx(x), sy(y))
+                })
                 .collect();
             if pts.len() >= 3 {
                 painter.add(Shape::closed_line(pts, Stroke::new(1.3_f32, ref_col)));
@@ -1004,14 +1025,43 @@ fn draw_mill_controls_panel(
                             ui,
                             iw - 6.0_f32,
                             *informative_only,
-                            "Otwór informacyjny (już wycięty w nestingu)",
-                            "Usuwa ścieżkę freza (Type=\"3\"). Wycięcie trafia do konturu <Outline> ze szczeliną 0.01 mm jako informacja dla operatora.",
+                            "Otwór informacyjny (wycięty w nestingu)",
+                            "Usuwa ścieżkę freza (Type=\"3\"). Wycięcie trafia do konturu <Outline> bez przedłużeń.",
                         )
                         .clicked()
                         {
                             *informative_only = !*informative_only;
                         }
-                        ui.add_space(4.0_f32);
+                        ui.add_space(6.0_f32);
+                    }
+
+                    let is_nesting_routed = *informative_only
+                        || op.op_target() == tekton_core::model::OpTarget::Nesting;
+                    if is_nesting_routed {
+                        Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(20, 168, 212, 24))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(20, 168, 212)))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_width((iw - 30.0_f32).max(160.0));
+                                ui.label(
+                                    RichText::new("Wycięcie wykonywane trasą Nesting")
+                                        .size(FS_MD)
+                                        .strong()
+                                        .color(Color32::from_rgb(56, 189, 248)),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Ta operacja zostanie wycięta bezpośrednio w bryle formatki (DXF / CIX). \
+                                         W programie SCX dla wiertarki nie jest generowana ścieżka frezowania — \
+                                         widoczny jest jedynie informacyjny obrys w <Outline> bez przedłużeń.",
+                                    )
+                                    .size(FS_SM)
+                                    .color(TX_2),
+                                );
+                            });
+                        return;
                     }
 
                     // 1. Strategia ścieżki
@@ -1149,9 +1199,9 @@ fn draw_mill_controls_panel(
                             Icon::Circle
                         }),
                         if cfg.bake_geometric_offset {
-                            "Korekta przeliczona we współrzędnych X/Y (ToolOffset=\"中\")"
+                            "Korekta przeliczona we współrzędnych X/Y (ToolOffset=środek)"
                         } else {
-                            "Korekta atrybutem maszyny ToolOffset=\"左/右\""
+                            "Korekta atrybutem maszyny ToolOffset (lewo / prawo)"
                         },
                         cfg.bake_geometric_offset,
                     );

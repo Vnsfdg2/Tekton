@@ -5952,9 +5952,6 @@ impl NestingUiState {
             452.0,
             true,
             |ui| {
-                let mut persist_sheets = false;
-                let mut delete_sheet_id: Option<u64> = None;
-
                 // Nagłówek popovera
                 Frame::NONE
                     .fill(Color32::from_rgb(24, 27, 32))
@@ -6165,7 +6162,7 @@ impl NestingUiState {
 
                 ScrollArea::vertical()
                     .id_salt("pop_active_groups_scroll")
-                    .max_height(246.0)
+                    .max_height(370.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -6678,7 +6675,7 @@ impl NestingUiState {
                     .show(ui, |ui| {
                         ScrollArea::vertical()
                             .id_salt("pop_stock_list_scroll")
-                            .max_height(112.0)
+                            .max_height(168.0)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
@@ -6709,10 +6706,54 @@ impl NestingUiState {
                                         width: st.width,
                                         name: st.name.clone(),
                                     };
-                                    let dnd_resp = ui.dnd_drag_source(
-                                        egui::Id::new(("pop_stock_item", st.id)),
-                                        payload,
-                                        |ui| {
+                                    let drag_id = egui::Id::new(("pop_stock_item", st.id));
+                                    let dnd_resp = ui.dnd_drag_source(drag_id, payload, |ui| {
+                                        if ui.ctx().is_being_dragged(drag_id) {
+                                            // Podczas przeciągania pokazuj wyłącznie kompaktowy badge (bez pełnego wiersza i bez X)
+                                            let bar_c = if st.kind == StockSheetKind::Remnant {
+                                                Color32::from_rgb(234, 179, 8)
+                                            } else {
+                                                ACC
+                                            };
+                                            let fr = Frame::NONE
+                                                .fill(Color32::from_rgb(22, 24, 28))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(62, 68, 78)))
+                                                .inner_margin(Margin {
+                                                    left: 7,
+                                                    right: 7,
+                                                    top: 3,
+                                                    bottom: 3,
+                                                })
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{}×{}",
+                                                                format_num(st.length),
+                                                                format_num(st.width)
+                                                            ))
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(TX),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(&st.name)
+                                                                .size(10.0)
+                                                                .color(TX_2),
+                                                        );
+                                                    });
+                                                });
+                                            let r = fr.response.rect;
+                                            ui.painter().rect_filled(
+                                                Rect::from_min_max(
+                                                    r.left_top(),
+                                                    Pos2::new(r.left() + 2.5, r.bottom()),
+                                                ),
+                                                0.0,
+                                                bar_c,
+                                            );
+                                        } else {
                                             Frame::NONE
                                                 .fill(if is_pick {
                                                     Color32::from_rgb(17, 33, 41)
@@ -6745,30 +6786,10 @@ impl NestingUiState {
                                                                 .size(10.5)
                                                                 .color(TX_2),
                                                         );
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                if ui
-                                                                    .add(
-                                                                        egui::Button::new(
-                                                                            RichText::new("×")
-                                                                                .size(11.0)
-                                                                                .color(TX_3),
-                                                                        )
-                                                                        .frame(false),
-                                                                    )
-                                                                    .clicked()
-                                                                {
-                                                                    delete_sheet_id = Some(st.id);
-                                                                }
-                                                            },
-                                                        );
                                                     });
                                                 });
-                                        },
-                                    );
+                                        }
+                                    });
                                     if dnd_resp.response.clicked() {
                                         self.popover_pick_stock_id = if is_pick {
                                             None
@@ -6779,20 +6800,6 @@ impl NestingUiState {
                                 }
                             });
                     });
-
-                if let Some(del_id) = delete_sheet_id {
-                    self.stock_sheets.retain(|s| s.id != del_id);
-                    for r in self.material_rules.values_mut() {
-                        r.assigned_remnant_ids.retain(|&id| id != del_id);
-                    }
-                    if self.popover_pick_stock_id == Some(del_id) {
-                        self.popover_pick_stock_id = None;
-                    }
-                    persist_sheets = true;
-                }
-                if persist_sheets {
-                    self.persist_stock_sheets();
-                }
             },
         );
         self.sheet_popover_open = sheet_pop_open;

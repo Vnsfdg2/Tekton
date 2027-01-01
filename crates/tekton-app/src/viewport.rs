@@ -143,6 +143,7 @@ pub struct ViewportState {
     pub show_grid: bool,
     pub cursor_mm: Option<(f64, f64)>,
     pub hovered_op: Option<usize>,
+    pub scx_hovered_op: Option<usize>,
     pub hovered_edge: Option<u8>,
     pub hovered_dxf_entity: Option<usize>,
     pub selected_dxf_entity: Option<usize>,
@@ -166,6 +167,7 @@ impl Default for ViewportState {
             show_grid: true,
             cursor_mm: None,
             hovered_op: None,
+            scx_hovered_op: None,
             hovered_edge: None,
             hovered_dxf_entity: None,
             selected_dxf_entity: None,
@@ -318,19 +320,12 @@ pub fn draw_cad_viewport(
         Pos2::new(ox_right, oy_bottom),
     );
 
-    // 2. Realny kontur <Outline> formatki (albo prostokąt L×W) — w trybie Wiertarki odwrócona strona ma turkusowe oznaczenie
+    // 2. Realny kontur <Outline> formatki (albo prostokąt L×W)
     let show_upside_down = !is_parts_csv_stage && is_upside_down_side;
-    let (board_fill, board_stroke) = if show_upside_down {
-        (
-            Color32::from_rgb(16, 30, 31),
-            Stroke::new(1.8_f32, Color32::from_rgb(56, 198, 182)),
-        )
-    } else {
-        (
-            Color32::from_rgb(22, 25, 28),
-            Stroke::new(1.1_f32, Color32::from_rgb(64, 72, 80)),
-        )
-    };
+    let (board_fill, board_stroke) = (
+        Color32::from_rgb(22, 25, 28),
+        Stroke::new(1.1_f32, Color32::from_rgb(64, 72, 80)),
+    );
 
     let board_poly_pts: Vec<Pos2> = if panel.outline.len() >= 3 {
         let outline_mm = tessellate_loop(&panel.outline, 8.0);
@@ -410,20 +405,6 @@ pub fn draw_cad_viewport(
         }
     } else {
         painter.rect_stroke(board_rect, 0.0_f32, board_stroke, StrokeKind::Outside);
-    }
-
-    if show_upside_down {
-        let inner_r = board_rect.shrink(4.0);
-        if inner_r.width() > 16.0 && inner_r.height() > 16.0 {
-            let dash_col = Color32::from_rgba_unmultiplied(56, 198, 182, 85);
-            let corners = [
-                inner_r.left_top(),
-                inner_r.right_top(),
-                inner_r.right_bottom(),
-                inner_r.left_bottom(),
-            ];
-            draw_dashed_closed_poly(&painter, &corners, 7.0, 6.0, Stroke::new(1.0_f32, dash_col));
-        }
     }
 
     if !is_parts_csv_stage && panel.operations.is_empty() && ghost_ops.is_empty() {
@@ -1645,11 +1626,15 @@ pub fn draw_cad_viewport(
         );
         let badge_center = Pos2::new(board_rect.center().x, board_rect.bottom() + 72.0);
         let badge_rect = Rect::from_center_size(badge_center, galley.size() + Vec2::new(14.0, 6.0));
-        painter.rect_filled(badge_rect, 0.0_f32, Color32::from_rgb(14, 34, 35));
+        painter.rect_filled(
+            badge_rect,
+            0.0_f32,
+            Color32::from_rgba_unmultiplied(14, 34, 35, 165),
+        );
         painter.rect_stroke(
             badge_rect,
             0.0_f32,
-            Stroke::new(1.0_f32, Color32::from_rgb(56, 198, 182)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(56, 198, 182, 180)),
             StrokeKind::Inside,
         );
         painter.galley(
@@ -1699,7 +1684,7 @@ pub fn draw_cad_viewport(
             Operation::ContourCut { .. } => 5,
         };
 
-        let is_sel = *selection == Some(Selection::Op(idx));
+        let is_sel = *selection == Some(Selection::Op(idx)) || vp.scx_hovered_op == Some(idx);
         let is_disabled = panel.is_op_disabled(idx);
         let eff_target = op.effective_op_target();
         let col_disabled = Color32::from_rgba_unmultiplied(115, 124, 136, 95);
@@ -2195,7 +2180,11 @@ pub fn draw_cad_viewport(
                     } else {
                         let pts: Vec<Pos2> = tessellate_loop(contour, 8.0)
                             .iter()
-                            .map(|q| Pos2::new(sx(q[0]), sy(q[1])))
+                            .map(|q| {
+                                let x = q[0].clamp(0.0, panel.length.max(0.0));
+                                let y = q[1].clamp(0.0, panel.width.max(0.0));
+                                Pos2::new(sx(x), sy(y))
+                            })
                             .collect();
                         if pts.len() >= 3 {
                             draw_filled_concave_poly(&painter, &pts, BG_CANVAS);

@@ -34,6 +34,23 @@ pub fn render_scx_xml_with_saw_limits(
     render_scx_xml_full(panel, saw_blade_thickness, max_saw_groove_width, 12.0, 12.0)
 }
 
+/// Element modelu przypisany do zakresu linii w wygenerowanym kodzie SCX XML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScxLineTarget {
+    /// Operacja o indeksie `idx` w `panel.operations` przekazanym do `render_scx_xml_full_with_map`.
+    Op(usize),
+    /// Obrzeże ściany `Face` (1=dół, 2=góra, 3=lewo, 4=prawo).
+    Edge(u8),
+}
+
+/// Powiązanie zakresu linii (0-based, włącznie) kodu SCX XML z elementem w podglądzie 2D.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScxLineSpan {
+    pub line_start: usize,
+    pub line_end: usize,
+    pub target: ScxLineTarget,
+}
+
 pub fn render_scx_xml_full(
     panel: &PanelProgram,
     saw_blade_thickness: f64,
@@ -41,7 +58,25 @@ pub fn render_scx_xml_full(
     top_router_dia: f64,
     bottom_spindle_dia: f64,
 ) -> String {
+    render_scx_xml_full_with_map(
+        panel,
+        saw_blade_thickness,
+        max_saw_groove_width,
+        top_router_dia,
+        bottom_spindle_dia,
+    )
+    .0
+}
+
+pub fn render_scx_xml_full_with_map(
+    panel: &PanelProgram,
+    saw_blade_thickness: f64,
+    max_saw_groove_width: f64,
+    top_router_dia: f64,
+    bottom_spindle_dia: f64,
+) -> (String, Vec<ScxLineSpan>) {
     let mut out = String::with_capacity(4096);
+    let mut line_map: Vec<ScxLineSpan> = Vec::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n");
     out.push_str("<Root Cad=\"BuiltInCad\" version=\"2.0\">\r\n");
     out.push_str("  <Project>\r\n");
@@ -95,6 +130,15 @@ pub fn render_scx_xml_full(
                     Vec::new()
                 };
                 if pts.len() >= 3 {
+                    // Przytnij ewentualne przedłużenia technologiczne (np. +7 mm dla frezu Nestingu)
+                    // do obrysu formatki [0..L] × [0..W], aby w <Outline> SCX nie wystawały poza płytę.
+                    for q in &mut pts {
+                        q[0] = q[0].clamp(0.0, panel.length.max(0.0));
+                        q[1] = q[1].clamp(0.0, panel.width.max(0.0));
+                    }
+                    pts.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-4);
+                }
+                if pts.len() >= 3 {
                     if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
                         if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-4 {
                             pts.pop();
@@ -106,6 +150,30 @@ pub fn render_scx_xml_full(
                 None
             }
         })
+        .collect();
+
+    // Operacje pominięte dla Wiertarki: `MillPocket` z `informative_only`/`Nesting`,
+    // `ContourCut` w `Auto`/`Nesting`, oraz jawnie ustawione `OpTarget::Nesting`
+    let skip_in_scx = |op: &Operation| -> bool {
+        match op {
+            Operation::MillPocket {
+                informative_only,
+                target,
+                ..
+            } => *informative_only || *target == crate::model::OpTarget::Nesting,
+            Operation::ContourCut { target, .. } => *target != crate::model::OpTarget::DrillScx,
+            Operation::VerticalDrill { target, .. } | Operation::Groove { target, .. } => {
+                *target == crate::model::OpTarget::Nesting
+            }
+            _ => false,
+        }
+    };
+    let active_ops: Vec<&Operation> = panel
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(idx, op)| !panel.is_op_disabled(*idx) && !skip_in_scx(op))
+        .map(|(_, op)| op)
         .collect();
 
     // <Outline> — jeśli kontur ma łuki `bulge` lub otwory informacyjne z szczeliną 0.01 mm, rozwijamy do punktów dla podglądu w NangXinPCDrillCAM
@@ -122,7 +190,7 @@ pub fn render_scx_xml_full(
                 [panel.length, 0.0],
             ]
         };
-        let stitched = stitch_informative_holes_into_outline(&base_loop, &info_holes);
+        let stitched = stitch_informative_holes_avoiding_ops(&base_loop, &info_holes, &active_ops);
         for q in stitched {
             out.push_str(&format!(
                 "          <Point X=\"{}\" Y=\"{}\" />\r\n",
@@ -159,27 +227,8 @@ pub fn render_scx_xml_full(
     out.push_str("        </Outline>\r\n");
     out.push_str("        <Innerlines />\r\n");
 
-    // <Machines> (operacje pominięte dla Wiertarki: `MillPocket` z `informative_only`/`Nesting`,
-    // `ContourCut` w `Auto`/`Nesting`, oraz jawnie ustawione `OpTarget::Nesting`)
-    let skip_in_scx = |op: &Operation| -> bool {
-        match op {
-            Operation::MillPocket {
-                informative_only,
-                target,
-                ..
-            } => *informative_only || *target == crate::model::OpTarget::Nesting,
-            Operation::ContourCut { target, .. } => *target != crate::model::OpTarget::DrillScx,
-            Operation::VerticalDrill { target, .. } | Operation::Groove { target, .. } => {
-                *target == crate::model::OpTarget::Nesting
-            }
-            _ => false,
-        }
-    };
-    let has_active_machines = panel
-        .operations
-        .iter()
-        .enumerate()
-        .any(|(idx, op)| !panel.is_op_disabled(idx) && !skip_in_scx(op));
+    // <Machines>
+    let has_active_machines = !active_ops.is_empty();
     if !has_active_machines {
         out.push_str("        <Machines />\r\n");
     } else {
@@ -188,6 +237,7 @@ pub fn render_scx_xml_full(
             if panel.is_op_disabled(idx) || skip_in_scx(op) {
                 continue;
             }
+            let line_start = out.lines().count();
             match op {
                 Operation::HorizontalDrill {
                     face,
@@ -374,35 +424,44 @@ pub fn render_scx_xml_full(
                     }
                 }
             }
+            let line_end = out.lines().count();
+            if line_end > line_start {
+                line_map.push(ScxLineSpan {
+                    line_start,
+                    line_end: line_end - 1,
+                    target: ScxLineTarget::Op(idx),
+                });
+            }
         }
         out.push_str("        </Machines>\r\n");
     }
 
     // <EdgeGroup> (verified mapping: 1=Bottom, 2=Top, 3=Left, 4=Right)
     out.push_str("        <EdgeGroup X1=\"0\" Y1=\"0\">\r\n");
-    out.push_str(&format!(
-        "          <Edge Face=\"2\" Thickness=\"{}\" Pre_Milling=\"0\" X=\"0\" Y=\"0\" CentralAngle=\"0\" />\r\n",
-        fmt_num(panel.edges.face2_top)
-    ));
-    out.push_str(&format!(
-        "          <Edge Face=\"1\" Thickness=\"{}\" Pre_Milling=\"0\" X=\"0\" Y=\"0\" CentralAngle=\"0\" />\r\n",
-        fmt_num(panel.edges.face1_bottom)
-    ));
-    out.push_str(&format!(
-        "          <Edge Face=\"4\" Thickness=\"{}\" Pre_Milling=\"0\" X=\"0\" Y=\"0\" CentralAngle=\"0\" />\r\n",
-        fmt_num(panel.edges.face4_right)
-    ));
-    out.push_str(&format!(
-        "          <Edge Face=\"3\" Thickness=\"{}\" Pre_Milling=\"0\" X=\"0\" Y=\"0\" CentralAngle=\"0\" />\r\n",
-        fmt_num(panel.edges.face3_left)
-    ));
+    for (face, th) in [
+        (2u8, panel.edges.face2_top),
+        (1u8, panel.edges.face1_bottom),
+        (4u8, panel.edges.face4_right),
+        (3u8, panel.edges.face3_left),
+    ] {
+        let ln = out.lines().count();
+        out.push_str(&format!(
+            "          <Edge Face=\"{face}\" Thickness=\"{}\" Pre_Milling=\"0\" X=\"0\" Y=\"0\" CentralAngle=\"0\" />\r\n",
+            fmt_num(th)
+        ));
+        line_map.push(ScxLineSpan {
+            line_start: ln,
+            line_end: ln,
+            target: ScxLineTarget::Edge(face),
+        });
+    }
     out.push_str("        </EdgeGroup>\r\n");
 
     out.push_str("      </Panel>\r\n");
     out.push_str("    </Panels>\r\n");
     out.push_str("  </Project>\r\n");
     out.push_str("</Root>\r\n");
-    out
+    (out, line_map)
 }
 
 /// Zapisuje wyliczone przejście frezowania `Type="3"` (zarówno zamknięte kieszenie `Pocket="1" Closed="1"`,
@@ -487,6 +546,18 @@ pub fn stitch_informative_holes_into_outline(
     outer: &[[f64; 2]],
     holes: &[Vec<[f64; 2]>],
 ) -> Vec<[f64; 2]> {
+    stitch_informative_holes_avoiding_ops(outer, holes, &[])
+}
+
+/// Jak [`stitch_informative_holes_into_outline`], ale dodatkowo omija aktywne operacje poziome
+/// i pionowe (`HorizontalDrill`, `VerticalDrill`, `Groove`, `LamelloP14`): jeśli najkrótsza szczelina
+/// koliduje z operacją (np. otwór poziomy Ø6 na tej samej krawędzi co szczelina w `S01_24`),
+/// wybiera następną najkrótszą bezkolizyjną krawędź (np. obróconą o 90° w stronę bliższego boku).
+pub fn stitch_informative_holes_avoiding_ops(
+    outer: &[[f64; 2]],
+    holes: &[Vec<[f64; 2]>],
+    active_ops: &[&Operation],
+) -> Vec<[f64; 2]> {
     let mut poly = outer.to_vec();
     if poly.len() < 3 {
         return poly;
@@ -509,11 +580,9 @@ pub fn stitch_informative_holes_into_outline(
 
         let n_out = poly.len();
         let n_h = hole.len();
-        let mut best_d2 = f64::MAX;
-        let mut best_seg = 0usize;
-        let mut best_q = poly[0];
-        let mut best_hi = 0usize;
 
+        // Zbierz wszystkie pary (krawędź zewnętrzna, punkt na otworze) i posortuj rosnąco po długości szczeliny
+        let mut candidates: Vec<(f64, usize, [f64; 2], usize)> = Vec::new();
         for seg_i in 0..n_out {
             let a = poly[seg_i];
             let b = poly[(seg_i + 1) % n_out];
@@ -530,15 +599,40 @@ pub fn stitch_informative_holes_into_outline(
                 let t = raw_t.clamp(margin_t, 1.0 - margin_t);
                 let q = [a[0] + dx * t, a[1] + dy * t];
                 let d2 = (hp[0] - q[0]).powi(2) + (hp[1] - q[1]).powi(2);
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best_seg = seg_i;
-                    best_q = q;
-                    best_hi = hi;
+                if d2 >= 0.05 * 0.05 {
+                    candidates.push((d2, seg_i, q, hi));
                 }
             }
         }
+        if candidates.is_empty() {
+            continue;
+        }
+        candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
+        let shortest_seg = candidates[0].1;
+        let shortest_collides =
+            slit_collides_with_ops(candidates[0].2, hole[candidates[0].3], active_ops, 2.0);
+        // Jeśli najkrótsza szczelina koliduje z operacją, w pierwszej kolejności spróbuj
+        // obrócić szczelinę na INNĄ (bliższą wolną) krawędź zewnętrzną (np. o 90° w prawo w S01_24),
+        // żeby nie zostawiać szczeliny tuż obok wiertła poziomego na tej samej krawędzi.
+        let chosen = if !shortest_collides {
+            candidates[0]
+        } else {
+            candidates
+                .iter()
+                .find(|&&(_, seg_i, q, hi)| {
+                    seg_i != shortest_seg && !slit_collides_with_ops(q, hole[hi], active_ops, 2.0)
+                })
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .find(|&&(_, _, q, hi)| !slit_collides_with_ops(q, hole[hi], active_ops, 2.0))
+                })
+                .copied()
+                .unwrap_or(candidates[0])
+        };
+
+        let (_, best_seg, best_q, best_hi) = chosen;
         let hp = hole[best_hi];
         let vx = hp[0] - best_q[0];
         let vy = hp[1] - best_q[1];
@@ -572,6 +666,95 @@ pub fn stitch_informative_holes_into_outline(
     }
 
     poly
+}
+
+/// Sprawdza, czy odcinek szczeliny `q -> hp` (z marginesem bezpieczeństwa `2 mm`) koliduje
+/// z aktywną operacją poziomą lub pionową.
+fn slit_collides_with_ops(
+    q: [f64; 2],
+    hp: [f64; 2],
+    active_ops: &[&Operation],
+    horiz_clearance: f64,
+) -> bool {
+    const CLEARANCE: f64 = 2.0;
+    for op in active_ops {
+        let collides = match op {
+            Operation::HorizontalDrill {
+                face,
+                x,
+                y,
+                diameter,
+                depth,
+                ..
+            } => {
+                let b0 = [*x, *y];
+                let b1 = match face {
+                    1 => [*x, *y - *depth],
+                    2 => [*x, *y + *depth],
+                    3 => [*x - *depth, *y],
+                    4 => [*x + *depth, *y],
+                    _ => [*x, *y],
+                };
+                let pad = if *face == 1 || *face == 2 || *face == 3 || *face == 4 {
+                    horiz_clearance
+                } else {
+                    CLEARANCE
+                };
+                seg_to_seg_dist(q, hp, b0, b1) < (*diameter * 0.5 + pad)
+            }
+            Operation::VerticalDrill {
+                x, y, diameter, ..
+            } => point_to_seg_dist([*x, *y], q, hp) < (*diameter * 0.5 + CLEARANCE),
+            Operation::Groove {
+                x,
+                y,
+                end_x,
+                end_y,
+                width,
+                ..
+            } => seg_to_seg_dist(q, hp, [*x, *y], [*end_x, *end_y]) < (*width * 0.5 + CLEARANCE),
+            Operation::LamelloP14 { x, y, .. } => point_to_seg_dist([*x, *y], q, hp) < 15.0,
+            _ => false,
+        };
+        if collides {
+            return true;
+        }
+    }
+    false
+}
+
+fn point_to_seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let l2 = dx * dx + dy * dy;
+    if l2 < 1e-9 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0);
+    let proj = [a[0] + dx * t, a[1] + dy * t];
+    (p[0] - proj[0]).hypot(p[1] - proj[1])
+}
+
+fn seg_to_seg_dist(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
+    if segs_intersect(a, b, c, d) {
+        return 0.0;
+    }
+    point_to_seg_dist(a, c, d)
+        .min(point_to_seg_dist(b, c, d))
+        .min(point_to_seg_dist(c, a, b))
+        .min(point_to_seg_dist(d, a, b))
+}
+
+fn segs_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let cross = |o: [f64; 2], p: [f64; 2], q: [f64; 2]| {
+        (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
+    };
+    let d1 = cross(a, b, c);
+    let d2 = cross(a, b, d);
+    let d3 = cross(c, d, a);
+    let d4 = cross(c, d, b);
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
 }
 
 #[cfg(test)]
@@ -699,5 +882,131 @@ mod tests {
             mill_as_pocket: true,
         }]);
         assert!(render_scx_xml(&hole_milled).contains("Type=\"3\""));
+    }
+
+    #[test]
+    fn slit_rotates_away_from_horizontal_drill_like_s01_24() {
+        let outer = vec![[0.0, 292.0], [0.0, 0.0], [584.0, 0.0], [584.0, 292.0]];
+        // Uproszczony kontur kapsuły z S01_24 (górny wierzchołek dokładnie na X=539, Y=259.5)
+        let hole = vec![
+            [531.5, 211.5],
+            [546.5, 211.5],
+            [546.5, 252.0],
+            [539.0, 259.5],
+            [531.5, 252.0],
+        ];
+        // Wiertło poziome Ø6 dokładnie na X=539, Y=292 (jak w S01_24_18x292x584.scx)
+        let drill_top = Operation::HorizontalDrill {
+            face: 1,
+            x: 539.0,
+            y: 292.0,
+            z: 9.0,
+            diameter: 6.0,
+            depth: 35.1261,
+        };
+        let drill_r1 = Operation::HorizontalDrill {
+            face: 3,
+            x: 584.0,
+            y: 242.0,
+            z: 9.0,
+            diameter: 5.0,
+            depth: 39.5,
+        };
+        let drill_r2 = Operation::HorizontalDrill {
+            face: 3,
+            x: 584.0,
+            y: 210.0,
+            z: 9.0,
+            diameter: 5.0,
+            depth: 39.5,
+        };
+        let ops: Vec<&Operation> = vec![&drill_top, &drill_r1, &drill_r2];
+        let stitched = stitch_informative_holes_avoiding_ops(&outer, &[hole], &ops);
+
+        let hits_top_drill = stitched
+            .iter()
+            .any(|p| (p[1] - 292.0).abs() < 0.1 && (p[0] - 539.0).abs() < 15.0);
+        let exits_right_edge = stitched
+            .iter()
+            .any(|p| (p[0] - 584.0).abs() < 0.1 && (p[1] > 245.0 || (p[1] > 213.0 && p[1] < 239.0)));
+        assert!(
+            !hits_top_drill,
+            "Szczelina nie może przecinać otworu poziomego Ø6 na górnej krawędzi (539, 292)"
+        );
+        assert!(
+            exits_right_edge,
+            "Szczelina powinna obrócić się w stronę bliższej wolnej prawej krawędzi (X=584)"
+        );
+    }
+
+    #[test]
+    fn line_map_tracks_machining_and_edge_lines() {
+        use crate::model::OpTarget;
+        let panel = PanelProgram {
+            id: "MAP1".into(),
+            name: "LINE_MAP".into(),
+            length: 400.0,
+            width: 300.0,
+            thickness: 18.0,
+            material: None,
+            grain: GrainDirection::None,
+            outline: vec![
+                Point2::new(400.0, 300.0),
+                Point2::new(0.0, 300.0),
+                Point2::new(0.0, 0.0),
+                Point2::new(400.0, 0.0),
+            ],
+            operations: vec![
+                Operation::VerticalDrill {
+                    face: 5,
+                    x: 50.0,
+                    y: 50.0,
+                    diameter: 8.0,
+                    depth: 12.0,
+                    is_through: false,
+                    target: OpTarget::Auto,
+                    mill_as_pocket: false,
+                },
+                Operation::VerticalDrill {
+                    face: 5,
+                    x: 150.0,
+                    y: 100.0,
+                    diameter: 35.0,
+                    depth: 18.0,
+                    is_through: true,
+                    target: OpTarget::DrillScx,
+                    mill_as_pocket: true,
+                },
+            ],
+            edges: EdgeBanding::default(),
+            warnings: vec![],
+            flipped_top_bottom: false,
+            disabled_ops: Default::default(),
+        };
+        let (xml, map) = render_scx_xml_full_with_map(&panel, 4.0, 7.0, 12.0, 12.0);
+        let lines: Vec<&str> = xml.lines().collect();
+
+        let op0 = map
+            .iter()
+            .find(|s| s.target == ScxLineTarget::Op(0))
+            .expect("missing Op(0) span");
+        assert_eq!(op0.line_start, op0.line_end);
+        assert!(lines[op0.line_start].contains("Type=\"2\""));
+
+        let op1 = map
+            .iter()
+            .find(|s| s.target == ScxLineTarget::Op(1))
+            .expect("missing Op(1) span");
+        assert!(op1.line_end > op1.line_start, "Type=\"3\" block should span multiple lines");
+        assert!(lines[op1.line_start].contains("Type=\"3\""));
+        assert!(lines[op1.line_end].contains("</Machining>"));
+
+        for face in 1u8..=4 {
+            let e = map
+                .iter()
+                .find(|s| s.target == ScxLineTarget::Edge(face))
+                .expect("missing Edge span");
+            assert!(lines[e.line_start].contains(&format!("Face=\"{face}\"")));
+        }
     }
 }

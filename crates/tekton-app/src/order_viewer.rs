@@ -60,8 +60,6 @@ pub struct OrderRowSeed {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CsvViewerAction {
     None,
-    /// Użytkownik zapisał zmiany do bieżącego pliku CSV — należy odświeżyć obrzeża w projekcie.
-    SavedCurrent(PathBuf),
     /// Użytkownik wyeksportował CSV pod nową ścieżkę.
     ExportedAs(PathBuf),
     /// Użytkownik kliknął „Importuj CSV…”.
